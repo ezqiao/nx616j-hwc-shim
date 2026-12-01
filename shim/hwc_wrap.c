@@ -54,6 +54,7 @@
 #include <string.h>
 #include <sys/system_properties.h>
 #include <sys/prctl.h>
+#include <pthread.h>
 #include <unistd.h>
 
 #include "hwc_abi.h"
@@ -120,6 +121,7 @@ static const char *kRealLib = "/vendor/lib64/hw/hwcomposer.qcom.real.so";
 static const char *kSymSetFrameBufferResolution = "_ZN3sdm10HWCDisplay24SetFrameBufferResolutionEjj";
 static const char *kSymSetMixerResolution = "_ZN3sdm17HWCDisplayBuiltIn18SetMixerResolutionEjj";
 static const char *kSymVtableBuiltIn = "_ZTVN3sdm17HWCDisplayBuiltInE";
+static const char *kSymGetActiveConfigIndex = "_ZN3sdm10HWCSession20GetActiveConfigIndexEiPj";
 
 typedef int (*set_resolution_fn)(void *self, uint32_t w, uint32_t h);
 typedef int32_t (*set_active_config_fn)(hwc2_device_t *, hwc2_display_t, hwc2_config_t);
@@ -137,6 +139,8 @@ static get_function_fn g_real_get_function;
 static set_active_config_fn g_real_set_active_config;
 static set_active_config_wc_fn g_real_set_active_config_wc;
 static void *g_display0;
+static void *g_session;              /* HWCSession, == the hwc2_device_t we hand out */
+static int (*g_get_config_index)(void *, int, uint32_t *);
 
 static int32_t shim_set_active_config(hwc2_device_t *device, hwc2_display_t display,
                                       hwc2_config_t config);
@@ -358,6 +362,79 @@ static int32_t shim_set_active_config_wc(hwc2_device_t *device, hwc2_display_t d
   return rc;
 }
 
+/*
+ * The composer service never asks us for setActiveConfig (it keeps its own
+ * dispatch table built before our wrapper could see it), so poll the session
+ * instead: HWCSession::GetActiveConfigIndex() is exported and needs nothing but
+ * the session pointer we already hold.
+ */
+static void apply_resize(int cfg) {
+  uint32_t w = 0;
+  uint32_t h = 0;
+  resolution_for((hwc2_config_t)cfg, &w, &h);
+  if (!w || !h) {
+    return;
+  }
+
+  if (!g_display0) {
+    g_display0 = find_display0(g_session);
+  }
+  if (!g_display0) {
+    mark("hwcshim-nodisp");
+    return;
+  }
+  mark("hwcshim-dispok");
+
+  for (int attempt = 0; attempt < 6; attempt++) {
+    if (!g_set_fb_res) {
+      return;
+    }
+    int err = g_set_fb_res(g_display0, w, h);
+    hwcshim_state[ST_SETFB_CALLS]++;
+    hwcshim_state[ST_SETFB_RC] = (uint64_t)(int64_t)err;
+    if (err == 0) {
+      return;
+    }
+    usleep(120 * 1000);
+  }
+}
+
+static void *watch_thread(void *arg) {
+  (void)arg;
+  uint32_t last = 0xFFFFFFFFu;
+  int pending = -1;
+  int countdown = 0;
+
+  for (;;) {
+    usleep(200 * 1000);
+    if (!g_session || !g_get_config_index) {
+      continue;
+    }
+
+    uint32_t cfg = 0xFFFFFFFFu;
+    if (g_get_config_index(g_session, 0, &cfg) != 0) {
+      continue;
+    }
+
+    if (cfg != last) {
+      int changed = (last != 0xFFFFFFFFu);
+      last = cfg;
+      if (changed) {
+        /* Give the DSI timing switch a few frames to settle before resizing. */
+        pending = (int)cfg;
+        countdown = 3;
+      }
+      continue;
+    }
+
+    if (pending >= 0 && countdown > 0 && --countdown == 0) {
+      apply_resize(pending);
+      pending = -1;
+    }
+  }
+  return NULL;
+}
+
 static hwc2_function_pointer_t shim_get_function(hwc2_device_t *device, int32_t descriptor) {
   hwc2_function_pointer_t fn = g_real_get_function(device, descriptor);
   hwcshim_state[ST_GETFN_CALLS]++;
@@ -405,6 +482,13 @@ static int shim_open(const hw_module_t *module, const char *id, hw_device_t **de
     return rc;
   }
 
+  /*
+   * The device handed back by the stock open() is the HWCSession itself
+   * (HWCSession derives from hwc2_device_t as its first base), so this pointer
+   * doubles as the session we poll from.
+   */
+  g_session = (void *)*device;
+
   /* hwc2_device_t has a stable two-field layout: common + getFunction. */
   hwc2_device_t *hwc2 = (hwc2_device_t *)*device;
   if (hwc2->getFunction) {
@@ -422,6 +506,22 @@ static int shim_open(const hw_module_t *module, const char *id, hw_device_t **de
   } else {
     LOGE("stock device has no getFunction, not hooking");
     probe("hwcshim: open NO getFunction\n");
+  }
+
+  if (!g_get_config_index) {
+    g_get_config_index = (int (*)(void *, int, uint32_t *))dlsym(g_real_handle,
+                                                                kSymGetActiveConfigIndex);
+  }
+  if (g_get_config_index) {
+    static int started;
+    if (!started) {
+      pthread_t tid;
+      started = 1;
+      if (pthread_create(&tid, NULL, watch_thread, NULL) == 0) {
+        pthread_detach(tid);
+        mark("hwcshim-watch");
+      }
+    }
   }
 
   return rc;

@@ -1,6 +1,6 @@
 id=nx616j_hwc_dualscreen
 name=Nubia X dual-screen HWC fix
-version=v1.0.6
-versionCode=7
+version=v1.0.7
+versionCode=8
 author=ezqiao
 description=Wraps /vendor/lib64/hw/hwcomposer.qcom.so so that switching to the rear panel (720x1520) also rebuilds the layer mixer and framebuffer. Without it the image lands in the top-left 2/3 of the rear display.
