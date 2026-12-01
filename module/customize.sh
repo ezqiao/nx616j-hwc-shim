@@ -55,3 +55,14 @@ else
 fi
 
 ui_print "- installed; reboot to apply"
+
+# Drop the helpers where they are easy to reach: the module itself is mounted
+# read-only, so users would otherwise have to guess the module path.
+for f in nx_display.sh probe_state.sh; do
+  [ -f "$MODPATH/tools/$f" ] || continue
+  if cp -f "$MODPATH/tools/$f" "/data/local/tmp/$f" 2>/dev/null; then
+    chmod 0755 "/data/local/tmp/$f"
+  fi
+done
+ui_print "- switch panels: su -c 'sh /data/local/tmp/nx_display.sh rear|main'"
+ui_print "- diagnose:      su -c 'sh /data/local/tmp/probe_state.sh'"

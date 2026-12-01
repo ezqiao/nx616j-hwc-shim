@@ -1,46 +1,51 @@
 # nx616j dual-screen HWC fix
 
-Fixes the Nubia X (`nx616j`) rear display on LineageOS 22.2: after switching to
-the 720×1520 rear panel the image lands in the **top-left two thirds** of the
-panel and touch is misaligned. This makes the rear display fill the panel
-correctly.
+Fixes the Nubia X (`nx616j`) rear display on LineageOS 22.2. After switching to
+the 720×1520 rear panel the image does not match the panel — it renders as if the
+screen were still 1080×2280, so only about two thirds of the composition is
+visible. This makes the rear panel fill correctly.
 
 Everything here is userspace only — no kernel change, no full-ROM rebuild.
 
 - **Target:** LineageOS 22.2 (Android 15), `nx616j`, stock kernel 4.9
 - **Result:** `hwcomposer.qcom.so` wrapper, shipped as a Magisk module
 - **Build:** GitHub Actions, ~1 minute, no Android source tree required
+- **Status:** verified on a real nx616j — rear panel fills, both directions
 
 ---
 
 ## The bug
 
-`service call SurfaceFlinger 1035 i32 1` switches HWC to the rear panel's display
-config. `HWCDisplay::SetActiveDisplayConfig()` only records the new config; the
-DSI timing is reprogrammed later in `HWCDisplayPrimary::Validate()`. Neither
-path touches the **layer mixer** or the **framebuffer**.
+One number is wrong: the **framebuffer** keeps the size HWC initialised with.
 
-Both are sized exactly once, in `HWDeviceDRM::Init()`:
+`service call SurfaceFlinger 1035 i32 1` switches the display config to the rear
+panel's timing. The stock blob handles the layer mixer correctly — its own log
+shows it resizing on every switch:
 
 ```
-HWDeviceDRM::PopulateDisplayAttributes: Display attributes[1]: WxH: 720x1520 ...
-HWDeviceDRM::UpdateMixerAttributes:      Mixer WxH 1080x2280 for Peripheral Display
-DisplayBase::SetFrameBufferConfig:       New framebuffer resolution (1080x2280)
-HWCDisplay::SetFrameBufferResolution:    New framebuffer resolution (1080x2280)
+HWDeviceDRM::UpdateMixerAttributes: Mixer WxH 1080x2280 for Peripheral Display
+... switch to config 1 ...
+HWDeviceDRM::UpdateMixerAttributes: Mixer WxH 720x1520 for Peripheral Display
 ```
 
-Note the second line: even when HWC starts up with the **rear** panel already
-active, the mixer is pinned to 1080×2280 — it takes the maximum of every timing
-the panel exposes, which is the main LCD. So the composition stays 1080×2280 and
-is cropped by a 720×1520 panel: `720 / 1080 = 0.667` — exactly the "two thirds"
-symptom.
+The framebuffer is never touched, so it stays at the value from
+`HWDeviceDRM::Init()`:
 
-Restarting the composer HAL does not help: the pin happens on every init. This
-was verified on device, which also rules out "boot directly into the rear panel".
+```
+DisplayBase::SetFrameBufferConfig: New framebuffer resolution (1080x2280)
+HWCDisplay::SetFrameBufferResolution: New framebuffer resolution (1080x2280)
+```
 
-QtI's closed vendor blob (`hwcomposer.sdm845.so` shipped with MoKee) calls
-`SetFrameBufferResolution()` + `SetMixerResolution()` on the switch. The open
-source display HAL does not. That is the entire difference.
+Composition therefore happens at 1080×2280 while the pipe downstream is
+720×1520. `720 / 1080 = 0.667` — the "two thirds" symptom.
+
+Restarting the composer HAL does not help: even when HWC starts up with the rear
+panel already active, the framebuffer is pinned to the maximum of every timing
+the panel exposes. That was measured on device and rules out "boot into the rear
+panel" as a workaround.
+
+The closed QTI blob MoKee ships calls `SetFrameBufferResolution()` on the switch.
+The open source display HAL does not. That is the entire difference.
 
 ## Two ways to fix it
 
@@ -60,55 +65,93 @@ Track A exists because Track B does not fit in a free CI runner. Track B is the
 
 1. `dlopen()`s the stock library, which the installer stashed as
    `hwcomposer.qcom.real.so`
-2. forwards `HMI.methods->open()` to it and takes the returned `hwc2_device_t`
-3. replaces `getFunction` with our own, which swaps in a trampoline for
-   `HWC2_FUNCTION_SET_ACTIVE_CONFIG` (descriptor 22)
-4. in the trampoline: call stock `set_active_config()`, then call the two
-   exported C++ methods the stock code forgot
+2. forwards `HMI.methods->open()` to it
+3. starts a watcher thread that polls `HWCSession::GetActiveConfigIndex()`
+   (falling back to `HWCDisplay::GetActiveConfig()` once the display object is
+   known) every 200 ms
+4. when the config changes, waits a few frames for the DSI timing to settle and
+   calls the method the stock code forgets:
 
 ```
-HWCDisplay::SetFrameBufferResolution(w, h)      _ZN3sdm10HWCDisplay24SetFrameBufferResolutionEjj
-HWCDisplayBuiltIn::SetMixerResolution(w, h)     _ZN3sdm17HWCDisplayBuiltIn18SetMixerResolutionEjj
+HWCDisplay::SetFrameBufferResolution(w, h)   _ZN3sdm10HWCDisplay24SetFrameBufferResolutionEjj
 ```
 
-Both are `GLOBAL DEFAULT` in the stock library, so `dlsym()` is enough — no
-headers, no class layout needed.
+The symbol is `GLOBAL DEFAULT` in the stock library, so `dlsym()` is enough — no
+headers, no class layout needed. The mixer is left alone: the stock blob already
+gets that right.
 
-The one genuinely awkward part is that HWC2 passes a display **index**, not a
-pointer, so the trampoline has to find the `HWCDisplay*` itself. It scans the
-`HWCSession` object for a pointer whose first word is
-`_ZTVN3sdm17HWCDisplayBuiltInE + 16`. On this device only slot 0 is ever
-populated, so the match is unique. Reads go through `/proc/self/mem` so that
-walking off the end of the object returns `EFAULT` instead of crashing the HAL.
+HWC2 passes a display **index**, not a pointer, so the wrapper has to find the
+`HWCDisplay*` itself. It scans the `HWCSession` object for a pointer whose first
+word is the `HWCDisplayBuiltIn` vtable (`_ZTVN3sdm17HWCDisplayBuiltInE + 16`, and
+`+24` for a secondary base). On this device only slot 0 is ever populated, so the
+match is unique. Reads go through `/proc/self/mem`, so walking past the end of
+the object returns `EFAULT` instead of crashing the HAL. The offset it settled on
+is `session+0xB8`.
+
+### Why not hook `getFunction`?
+
+The obvious approach — intercept `HWC2_FUNCTION_SET_ACTIVE_CONFIG` — does not
+work on this blob. SurfaceFlinger builds its HWC dispatch table once, from a
+device it obtained before the wrapper could see it, and then never asks again:
+the counter recorded exactly **two** `getFunction` calls, both with a non-descriptor
+argument, and **zero** interceptions of descriptors 22 (`SET_ACTIVE_CONFIG`) or
+64 (`SET_ACTIVE_CONFIG_WITH_CONSTRAINTS`). Polling the session is the path that
+actually runs.
 
 ## Install
 
-1. Download `nx616j-hwc-dualscreen-v1.0.0.zip` from the latest release (or the
-   run artifact).
+1. Download `nx616j-hwc-dualscreen-*.zip` from the latest release (or a run
+   artifact).
 2. Magisk → Modules → *Install from storage* → pick the zip → reboot.
-3. Switch to the rear panel:
+3. Switch panels with the bundled helper:
 
 ```sh
-# as root (adb root works on this userdebug build)
-echo 3 > /sys/kernel/lcd_enhance/lcd_state      # 3 = rear, 2 = main
-# power cycle the panel so dsi_bridge_enable applies it
-input keyevent 223; sleep 3; input keyevent 224
-cmd display set-user-preferred-display-mode 720 1520 68 0
+su -c 'sh /data/local/tmp/nx_display.sh rear'    # to the rear panel
+su -c 'sh /data/local/tmp/nx_display.sh main'    # back to the front
+su -c 'sh /data/local/tmp/nx_display.sh state'   # what is active now
 ```
 
-The rear panel should now fill completely.
+The installer copies the helper to `/data/local/tmp/nx_display.sh`; the source is
+`tools/nx_display.sh`.
 
-Check that the wrapper loaded and did its job:
+It does three things in order, because all three have to agree:
+
+| step | primary panel | rear panel |
+|---|---|---|
+| `lcd_state` | `2` | `3` |
+| display config (`SurfaceFlinger` 1035) | `0` → 1080×2280@60 | `1` → 720×1520@68 |
+| density | `wm density reset` (440) | `wm density 320` |
+
+`lcd_state` is only sampled while the dsi bridge enables the panel, so the write
+happens with the screen off (`input keyevent 223` … `224`). The display config
+must come *after* the panel is up: it is validated against the panel in use, and
+the wrapper sizes the framebuffer from the resulting config.
+
+`cmd display set-user-preferred-display-mode` looks like the right call but only
+records a preference on this build — it never reaches SurfaceFlinger, which is
+why the helper uses the transaction directly.
+
+Density matters for usability rather than correctness: the rear panel is 320 dpi
+but the system density is 440, so leaving it alone gives oversized UI and a
+narrower layout.
+
+### Verifying it worked
+
+The wrapper cannot write to logcat or stderr on this device — the same process
+logs its `SDM` tag fine, but nothing from the wrapper ever appears. It therefore
+publishes `hwcshim_state[80]`, an exported array that root can read straight out
+of the process:
 
 ```sh
-adb logcat -s hwcshim
-# expected:
-#   loaded, stock module=ok fb=ok mixer=ok vtable=ok
-#   intercepting HWC2_FUNCTION_SET_ACTIVE_CONFIG
-#   set_active_config(display=0 config=1) -> 0
-#   HWCDisplay found at session+0x...
-#   SetFrameBufferResolution(720x1520) -> 0
-#   SetMixerResolution(720x1520) -> 0
+su -c 'sh /data/local/tmp/probe_state.sh'   # or read it by hand, see below
+```
+
+What you want to see after a switch: `SETFB_CALLS` incremented, `SETFB_RC = 0`,
+and the HAL's own confirmation in logcat:
+
+```
+DisplayBase::SetFrameBufferConfig: New framebuffer resolution (720x1520)
+HWCDisplay::SetFrameBufferResolution: New framebuffer resolution (720x1520)
 ```
 
 Override the config → resolution map if yours differs:
@@ -170,6 +213,17 @@ CC=$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android33-clang
 $CC -shared -fPIC -O2 -Ishim -o hwcomposer.qcom.so shim/hwc_wrap.c -ldl -llog
 ```
 
+## Repository layout
+
+```
+shim/hwc_wrap.c        the wrapper (one .so, ~9 KB)
+shim/hwc_abi.h         minimal hw_module_t / hw_device_t / hwc2_device_t layout
+module/                Magisk module: customize.sh, post-fs-data.sh, sepolicy.rule
+tools/nx_display.sh    panel switch helper (panel + config + density)
+patch/                 upstream source patch for LineageOS Gerrit (track B)
+docs/track-b.md        how to submit track B
+```
+
 ## Evidence / related reading
 
 - XDA thread: <https://xdaforums.com/t/rom-official-lineageos-22-2-weeklies-for-nubia-x.4767749/>
@@ -178,9 +232,9 @@ $CC -shared -fPIC -O2 -Ishim -o hwcomposer.qcom.so shim/hwc_wrap.c -ldl -llog
   - "not merged upstream": `post-90652707`
 - LineageOS quirk page: <https://wiki.lineageos.org/quirks/changing_screen_resolution/>
 
-The `UpdateMixerAttributes: Mixer WxH 1080x2280` line quoted above, and the fact
-that restarting the composer HAL does not change it, were measured on a real
-nx616j and are not part of wxin924's report.
+The measurements quoted above (mixer does follow the config, framebuffer does
+not, restarting the composer HAL does not help, `getFunction` is never asked for
+`setActiveConfig`) come from a real nx616j and are not part of wxin924's report.
 
 ## License
 
