@@ -1,0 +1,16 @@
+# Magisk live sepolicy patch.
+#
+# The shim dlopen()s the stashed stock library from
+# /vendor/lib64/hw/hwcomposer.qcom.real.so. Magisk mounts module files taken
+# from a module's system/ tree with the system_file label, but the HWC HAL
+# runs as hal_graphics_composer_default, which is only granted vendor_file.
+# Without this the process dies on every start and the device hangs on the
+# boot logo (the audit line is:
+#   avc: denied { read } for name="hwcomposer.qcom.real.so"
+#     scontext=u:r:hal_graphics_composer_default:s0
+#     tcontext=u:object_r:system_file:s0 tclass=file permissive=0).
+#
+# post-fs-data.sh also attempts to relabel the file to vendor_file; this rule
+# is the fallback that keeps the module bootable if the relabel is refused.
+allow hal_graphics_composer_default system_file file { open read getattr map execute }
+allow hal_graphics_composer_default vendor_file file { open read getattr map execute }

@@ -134,6 +134,34 @@ works — remove the module directory and reboot:
 adb shell su -c 'rm -rf /data/adb/modules/nx616j_hwc_dualscreen && reboot'
 ```
 
+## Gotcha: the stock HAL copy needs a vendor_file label
+
+The wrapper `dlopen()`s a copy of the stock library. That copy is a **new** file
+under `/vendor/lib64/hw`, so Magisk mounts it with the `system_file` label while
+the HWC process runs as `hal_graphics_composer_default`, which may only read
+`vendor_file`. The result is not a graceful failure: the HAL dies on every
+start, init restarts it, and the device hangs on the boot logo. The audit line is
+
+```
+avc: denied { read } for name="hwcomposer.qcom.real.so" dev="sda10"
+  scontext=u:r:hal_graphics_composer_default:s0
+  tcontext=u:object_r:system_file:s0 tclass=file permissive=0
+```
+
+and `dlopen()` reports it as a misleading `library ... not found`.
+
+Three layers deal with it: `customize.sh` runs `chcon u:object_r:vendor_file:s0`
+at install time, `post-fs-data.sh` retries after Magisk has mounted the module,
+and `sepolicy.rule` grants the access outright if the relabel is refused.
+
+If you ever boot-loop after installing: the device is **not** bricked, adb works
+even while it hangs on the logo.
+
+```sh
+adb shell su -c 'touch /data/adb/modules/nx616j_hwc_dualscreen/disable'
+adb reboot
+```
+
 ## Build locally
 
 ```sh

@@ -30,5 +30,17 @@ fi
 set_perm_recursive "$MODPATH" 0 0 0755 0644
 set_perm "$STASH" 0 0 0644
 set_perm "$MODPATH/system/vendor/lib64/hw/hwcomposer.qcom.so" 0 0 0644
+set_perm "$MODPATH/post-fs-data.sh" 0 0 0755
+
+# The stock copy is a new file under /vendor/lib64/hw, so Magisk labels it
+# system_file; hal_graphics_composer_default may only read vendor_file and the
+# HWC HAL crash-loops on boot without this. Magisk may re-label the tree again
+# at mount time, which is why post-fs-data.sh retries, and sepolicy.rule is the
+# final fallback.
+if chcon u:object_r:vendor_file:s0 "$STASH" 2>/dev/null; then
+  ui_print "- relabelled stock HAL to vendor_file"
+else
+  ui_print "! chcon refused; sepolicy.rule will grant access instead"
+fi
 
 ui_print "- installed; reboot to apply"
