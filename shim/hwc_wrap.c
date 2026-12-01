@@ -87,7 +87,7 @@ static void mark(const char *name) {
  * exported, so its address is base(.so) + st_value and root can read it straight
  * out of /proc/<pid>/mem while the HAL is running.
  */
-__attribute__((visibility("default"))) volatile uint64_t hwcshim_state[16];
+__attribute__((visibility("default"))) volatile uint64_t hwcshim_state[80];
 
 enum {
   ST_CTOR = 0,
@@ -106,6 +106,12 @@ enum {
   ST_LAST_DESCRIPTOR,
   ST_SCAN_HITS,
   ST_MAGIC = 15,
+  ST_DESC_LOG = 16,   /* 16..63: raw descriptor argument of each getFunction */
+  ST_DESC_N = 64,
+  ST_DEVICE = 65,     /* device pointer we hooked */
+  ST_DEV_TAG = 66,    /* *(uint32_t*)device */
+  ST_DEV_VER = 67,    /* *(uint32_t*)(device+4) */
+  ST_HIDE = 79,
 };
 
 static const char *kRealLib = "/vendor/lib64/hw/hwcomposer.qcom.real.so";
@@ -356,6 +362,10 @@ static hwc2_function_pointer_t shim_get_function(hwc2_device_t *device, int32_t 
   hwc2_function_pointer_t fn = g_real_get_function(device, descriptor);
   hwcshim_state[ST_GETFN_CALLS]++;
   hwcshim_state[ST_LAST_DESCRIPTOR] = (uint64_t)(int64_t)descriptor;
+  if (hwcshim_state[ST_DESC_N] < 48) {
+    hwcshim_state[ST_DESC_LOG + hwcshim_state[ST_DESC_N]] = (uint64_t)(int64_t)descriptor;
+    hwcshim_state[ST_DESC_N]++;
+  }
 
   if (descriptor == HWC2_FUNCTION_SET_ACTIVE_CONFIG) {
     hwcshim_state[ST_INTERCEPT_22]++;
@@ -398,6 +408,11 @@ static int shim_open(const hw_module_t *module, const char *id, hw_device_t **de
   /* hwc2_device_t has a stable two-field layout: common + getFunction. */
   hwc2_device_t *hwc2 = (hwc2_device_t *)*device;
   if (hwc2->getFunction) {
+    hwcshim_state[ST_DEVICE] = (uint64_t)(uintptr_t)hwc2;
+    if (hwc2->common.tag) {
+      hwcshim_state[ST_DEV_TAG] = ((const uint32_t *)hwc2)[0];
+      hwcshim_state[ST_DEV_VER] = ((const uint32_t *)hwc2)[1];
+    }
     g_real_get_function = hwc2->getFunction;
     hwc2->getFunction = shim_get_function;
     LOGI("hooked getFunction on device %p", (void *)hwc2);
