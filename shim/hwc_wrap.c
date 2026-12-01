@@ -53,6 +53,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/system_properties.h>
+#include <sys/prctl.h>
 #include <unistd.h>
 
 #include "hwc_abi.h"
@@ -73,6 +74,12 @@ static void probe(const char *msg) {
   size_t len = strlen(msg);
   ssize_t ignored = write(STDERR_FILENO, msg, len);
   (void)ignored;
+}
+
+/* Neither logcat nor stderr reaches us from this process, so record progress in
+ * the thread name instead: /proc/<pid>/comm is readable without any logging. */
+static void mark(const char *name) {
+  prctl(PR_SET_NAME, name, 0, 0, 0);
 }
 
 static const char *kRealLib = "/vendor/lib64/hw/hwcomposer.qcom.real.so";
@@ -254,9 +261,11 @@ static void after_config_change(hwc2_device_t *device, hwc2_display_t display,
   }
   if (!g_display0) {
     LOGE("HWCDisplay not located, leaving stock behaviour alone");
+    mark("hwcshim-nodisp");
     probe("hwcshim: NO DISPLAY OBJECT\n");
     return;
   }
+  mark("hwcshim-dispok");
   probe("hwcshim: display object ok\n");
 
   uint32_t w = 0;
@@ -286,6 +295,7 @@ static int32_t shim_set_active_config(hwc2_device_t *device, hwc2_display_t disp
                                       hwc2_config_t config) {
   int32_t rc = g_real_set_active_config(device, display, config);
   LOGI("set_active_config(display=%llu config=%u) -> %d", (unsigned long long)display, config, rc);
+  mark("hwcshim-t22");
   probe("hwcshim: TRAMPOLINE 22\n");
 
   if (rc == 0) {
@@ -299,6 +309,7 @@ static int32_t shim_set_active_config_wc(hwc2_device_t *device, hwc2_display_t d
   int32_t rc = g_real_set_active_config_wc(device, display, config, constraints, timeline);
   LOGI("set_active_config_wc(display=%llu config=%u) -> %d", (unsigned long long)display, config,
        rc);
+  mark("hwcshim-t64");
   probe("hwcshim: TRAMPOLINE 64\n");
 
   if (rc == 0) {
@@ -330,6 +341,7 @@ static hwc2_function_pointer_t shim_get_function(hwc2_device_t *device, int32_t 
 
 static int shim_open(const hw_module_t *module, const char *id, hw_device_t **device) {
   (void)module;
+  mark("hwcshim-open");
   probe("hwcshim: open called\n");
 
   if (!g_real_module || !g_real_module->methods || !g_real_module->methods->open) {
@@ -350,6 +362,7 @@ static int shim_open(const hw_module_t *module, const char *id, hw_device_t **de
     g_real_get_function = hwc2->getFunction;
     hwc2->getFunction = shim_get_function;
     LOGI("hooked getFunction on device %p", (void *)hwc2);
+    mark("hwcshim-hooked");
     probe("hwcshim: hooked getFunction\n");
   } else {
     LOGE("stock device has no getFunction, not hooking");
@@ -360,6 +373,7 @@ static int shim_open(const hw_module_t *module, const char *id, hw_device_t **de
 }
 
 __attribute__((constructor)) static void shim_init(void) {
+  mark("hwcshim-init");
   probe("hwcshim: ctor start\n");
   g_real_handle = dlopen(kRealLib, RTLD_NOW | RTLD_LOCAL);
   if (!g_real_handle) {
