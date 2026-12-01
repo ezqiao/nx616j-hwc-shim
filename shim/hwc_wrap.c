@@ -112,6 +112,10 @@ enum {
   ST_DEVICE = 65,     /* device pointer we hooked */
   ST_DEV_TAG = 66,    /* *(uint32_t*)device */
   ST_DEV_VER = 67,    /* *(uint32_t*)(device+4) */
+  ST_POLL_TICKS = 68,
+  ST_POLL_OK = 69,
+  ST_CFG_SEEN = 70,
+  ST_SCAN_AT_OPEN = 71,
   ST_HIDE = 79,
 };
 
@@ -122,6 +126,7 @@ static const char *kSymSetFrameBufferResolution = "_ZN3sdm10HWCDisplay24SetFrame
 static const char *kSymSetMixerResolution = "_ZN3sdm17HWCDisplayBuiltIn18SetMixerResolutionEjj";
 static const char *kSymVtableBuiltIn = "_ZTVN3sdm17HWCDisplayBuiltInE";
 static const char *kSymGetActiveConfigIndex = "_ZN3sdm10HWCSession20GetActiveConfigIndexEiPj";
+static const char *kSymGetActiveConfig = "_ZN3sdm10HWCDisplay15GetActiveConfigEPj";
 
 typedef int (*set_resolution_fn)(void *self, uint32_t w, uint32_t h);
 typedef int32_t (*set_active_config_fn)(hwc2_device_t *, hwc2_display_t, hwc2_config_t);
@@ -141,6 +146,7 @@ static set_active_config_wc_fn g_real_set_active_config_wc;
 static void *g_display0;
 static void *g_session;              /* HWCSession, == the hwc2_device_t we hand out */
 static int (*g_get_config_index)(void *, int, uint32_t *);
+static int (*g_get_active_config)(void *, uint32_t *);
 
 static int32_t shim_set_active_config(hwc2_device_t *device, hwc2_display_t display,
                                       hwc2_config_t config);
@@ -407,14 +413,20 @@ static void *watch_thread(void *arg) {
 
   for (;;) {
     usleep(200 * 1000);
-    if (!g_session || !g_get_config_index) {
-      continue;
-    }
+    hwcshim_state[ST_POLL_TICKS]++;
 
     uint32_t cfg = 0xFFFFFFFFu;
-    if (g_get_config_index(g_session, 0, &cfg) != 0) {
+    int ok = -1;
+    if (g_display0 && g_get_active_config) {
+      ok = g_get_active_config(g_display0, &cfg);
+    } else if (g_session && g_get_config_index) {
+      ok = g_get_config_index(g_session, 0, &cfg);
+    }
+    if (ok != 0) {
       continue;
     }
+    hwcshim_state[ST_POLL_OK]++;
+    hwcshim_state[ST_CFG_SEEN] = cfg;
 
     if (cfg != last) {
       int changed = (last != 0xFFFFFFFFu);
@@ -511,6 +523,13 @@ static int shim_open(const hw_module_t *module, const char *id, hw_device_t **de
   if (!g_get_config_index) {
     g_get_config_index = (int (*)(void *, int, uint32_t *))dlsym(g_real_handle,
                                                                 kSymGetActiveConfigIndex);
+  }
+  if (!g_get_active_config) {
+    g_get_active_config = (int (*)(void *, uint32_t *))dlsym(g_real_handle, kSymGetActiveConfig);
+  }
+  if (!g_display0) {
+    g_display0 = find_display0(g_session);
+    hwcshim_state[ST_SCAN_AT_OPEN] = g_display0 ? 1 : 0;
   }
   if (g_get_config_index) {
     static int started;
