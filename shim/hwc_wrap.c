@@ -1,0 +1,317 @@
+/*
+ * hwcomposer.qcom.so wrapper for the Nubia X (nx616j) dual-screen fix.
+ *
+ * Problem
+ * -------
+ * `service call SurfaceFlinger 1035 i32 1` switches HWC to the rear panel's
+ * display config (720x1520) but HWC only reprograms the DSI timing. The layer
+ * mixer *and* the framebuffer are sized once, at HWDeviceDRM::Init(), to the
+ * largest timing the panel exposes (1080x2280). Nothing resizes them on a config
+ * switch, so the composition lands in the top-left 2/3 of the rear panel and
+ * touch is off by the same factor.
+ *
+ * QtI's closed-source vendor blob does call SetFrameBufferResolution() and
+ * SetMixerResolution() on the switch; the open source sdm845 display HAL does
+ * not. That is the whole bug, and it is userspace-only.
+ *
+ * What this does
+ * --------------
+ * Rather than rebuilding the entire display HAL, this wrapper replaces
+ * /vendor/lib64/hw/hwcomposer.qcom.so, dlopen()s the stock library, and
+ * intercepts the single HWC2 entry point that matters:
+ *
+ *   getFunction(HWC2_FUNCTION_SET_ACTIVE_CONFIG) -> our trampoline
+ *
+ * After the stock set_active_config() returns we look up the HWCDisplay object
+ * and call the two methods the stock code forgot:
+ *
+ *   HWCDisplay::SetFrameBufferResolution(w, h)
+ *   HWCDisplayBuiltIn::SetMixerResolution(w, h)
+ *
+ * Both are exported (GLOBAL DEFAULT) by the stock library, so we can bind them
+ * with dlsym() without any headers or class definitions. The HWCDisplay object
+ * is located by scanning the HWCSession instance for a pointer whose vptr is
+ * _ZTVN3sdm17HWCDisplayBuiltInE + 16.
+ *
+ * Everything here is device-specific on purpose: the config -> resolution map
+ * defaults to nx616j's two panels and can be overridden with
+ *   setprop persist.hwcshim.cfg0 1080x2280
+ *   setprop persist.hwcshim.cfg1 720x1520
+ *
+ * If anything goes wrong we log and return the stock result untouched, so the
+ * worst case is "no fix", not "no display".
+ */
+
+#define _GNU_SOURCE
+
+#include <android/log.h>
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/system_properties.h>
+#include <unistd.h>
+
+#include "hwc_abi.h"
+
+#define TAG "hwcshim"
+#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
+#define LOGW(...) __android_log_print(ANDROID_LOG_WARN, TAG, __VA_ARGS__)
+#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, TAG, __VA_ARGS__)
+
+static const char *kRealLib = "/vendor/lib64/hw/hwcomposer.qcom.real.so";
+
+/* Verified on device with: readelf --dyn-syms /vendor/lib64/hw/hwcomposer.qcom.so */
+static const char *kSymSetFrameBufferResolution = "_ZN3sdm10HWCDisplay24SetFrameBufferResolutionEjj";
+static const char *kSymSetMixerResolution = "_ZN3sdm17HWCDisplayBuiltIn18SetMixerResolutionEjj";
+static const char *kSymVtableBuiltIn = "_ZTVN3sdm17HWCDisplayBuiltInE";
+
+typedef int (*set_resolution_fn)(void *self, uint32_t w, uint32_t h);
+typedef int32_t (*set_active_config_fn)(hwc2_device_t *, hwc2_display_t, hwc2_config_t);
+typedef hwc2_function_pointer_t (*get_function_fn)(hwc2_device_t *, int32_t);
+
+static void *g_real_handle;
+static hw_module_t *g_real_module;
+static const void *g_builtin_vptr;
+static set_resolution_fn g_set_fb_res;
+static set_resolution_fn g_set_mixer_res;
+static get_function_fn g_real_get_function;
+static set_active_config_fn g_real_set_active_config;
+static void *g_display0;
+
+static int32_t shim_set_active_config(hwc2_device_t *device, hwc2_display_t display,
+                                      hwc2_config_t config);
+static hwc2_function_pointer_t shim_get_function(hwc2_device_t *device, int32_t descriptor);
+static int shim_open(const hw_module_t *module, const char *id, hw_device_t **device);
+
+static hw_module_methods_t g_methods = {
+    .open = shim_open,
+};
+
+/*
+ * The loader reads tag/module_api_version/hal_api_version off this struct before
+ * it ever calls open(), so the constructor below copies them from the stock
+ * module. The values here are only a fallback.
+ */
+__attribute__((visibility("default"))) hw_module_t HMI = {
+    .tag = HARDWARE_MODULE_TAG,
+    .module_api_version = 0,
+    .hal_api_version = 0,
+    .id = "hwcomposer",
+    .name = "hwcomposer (nx616j dual-screen shim)",
+    .author = "nx616j-hwc-shim",
+    .methods = &g_methods,
+    .dso = NULL,
+    .reserved = {0},
+};
+
+static void *read_ptr(int fd, uintptr_t addr) {
+  void *value = NULL;
+  if (pread(fd, &value, sizeof(value), (off_t)addr) != (ssize_t)sizeof(value)) {
+    return NULL;
+  }
+  return value;
+}
+
+/*
+ * HWCSession passes the display *index* (not an object pointer) through every
+ * HWC2 entry point, so the trampoline has to dig the HWCDisplay* out of the
+ * session object itself.
+ *
+ * hwc_display_[HWC_NUM_DISPLAY_TYPES] sits deep inside a large, inheriting class,
+ * so its offset is not stable enough to hardcode. Instead we scan for a pointer
+ * whose first word is the HWCDisplayBuiltIn vtable: on this device only slot 0
+ * is ever populated (no external, no virtual display at boot), which makes the
+ * match unique.
+ *
+ * Reads go through /proc/self/mem so that walking past the end of the object
+ * returns EFAULT instead of killing the HAL.
+ */
+static void *find_display0(void *session) {
+  int fd = open("/proc/self/mem", O_RDONLY | O_CLOEXEC);
+  if (fd < 0) {
+    LOGE("open(/proc/self/mem) failed: %s", strerror(errno));
+    return NULL;
+  }
+
+  void *found = NULL;
+  const uintptr_t base = (uintptr_t)session;
+  for (uintptr_t off = sizeof(void *); off < 16384; off += sizeof(void *)) {
+    void *candidate = read_ptr(fd, base + off);
+    if (!candidate || (uintptr_t)candidate < 0x1000) {
+      continue;
+    }
+    if (read_ptr(fd, (uintptr_t)candidate) == g_builtin_vptr) {
+      found = candidate;
+      LOGI("HWCDisplay found at session+0x%lx", (unsigned long)off);
+      break;
+    }
+  }
+
+  close(fd);
+  return found;
+}
+
+static int parse_wh(const char *value, uint32_t *w, uint32_t *h) {
+  if (!value || !*value) {
+    return -1;
+  }
+  char *end = NULL;
+  unsigned long a = strtoul(value, &end, 10);
+  if (!end || (*end != 'x' && *end != 'X')) {
+    return -1;
+  }
+  unsigned long b = strtoul(end + 1, NULL, 10);
+  if (!a || !b) {
+    return -1;
+  }
+  *w = (uint32_t)a;
+  *h = (uint32_t)b;
+  return 0;
+}
+
+static void resolution_for(hwc2_config_t config, uint32_t *w, uint32_t *h) {
+  char key[PROP_NAME_MAX];
+  char value[PROP_VALUE_MAX];
+
+  snprintf(key, sizeof(key), "persist.hwcshim.cfg%u", config);
+  if (__system_property_get(key, value) > 0 && parse_wh(value, w, h) == 0) {
+    LOGI("config %u -> %ux%u (from %s)", config, *w, *h, key);
+    return;
+  }
+
+  switch (config) {
+    case 0: /* main LCD */
+      *w = 1080;
+      *h = 2280;
+      break;
+    case 1: /* rear OLED */
+      *w = 720;
+      *h = 1520;
+      break;
+    default:
+      *w = 0;
+      *h = 0;
+      break;
+  }
+}
+
+static int32_t shim_set_active_config(hwc2_device_t *device, hwc2_display_t display,
+                                      hwc2_config_t config) {
+  int32_t rc = g_real_set_active_config(device, display, config);
+  LOGI("set_active_config(display=%llu config=%u) -> %d", (unsigned long long)display, config, rc);
+
+  if (rc != 0 || display != 0) {
+    return rc;
+  }
+
+  if (!g_display0) {
+    g_display0 = find_display0(device);
+  }
+  if (!g_display0) {
+    LOGE("HWCDisplay not located, leaving stock behaviour alone");
+    return rc;
+  }
+
+  uint32_t w = 0;
+  uint32_t h = 0;
+  resolution_for(config, &w, &h);
+  if (!w || !h) {
+    LOGW("no resolution mapped for config %u", config);
+    return rc;
+  }
+
+  if (g_set_fb_res) {
+    int err = g_set_fb_res(g_display0, w, h);
+    LOGI("SetFrameBufferResolution(%ux%u) -> %d", w, h, err);
+  } else {
+    LOGE("SetFrameBufferResolution not resolvable");
+  }
+
+  if (g_set_mixer_res) {
+    int err = g_set_mixer_res(g_display0, w, h);
+    LOGI("SetMixerResolution(%ux%u) -> %d", w, h, err);
+  } else {
+    LOGE("SetMixerResolution not resolvable");
+  }
+
+  return rc;
+}
+
+static hwc2_function_pointer_t shim_get_function(hwc2_device_t *device, int32_t descriptor) {
+  hwc2_function_pointer_t fn = g_real_get_function(device, descriptor);
+
+  if (descriptor == HWC2_FUNCTION_SET_ACTIVE_CONFIG) {
+    g_real_set_active_config = (set_active_config_fn)fn;
+    LOGI("intercepting HWC2_FUNCTION_SET_ACTIVE_CONFIG");
+    return (hwc2_function_pointer_t)shim_set_active_config;
+  }
+
+  return fn;
+}
+
+static int shim_open(const hw_module_t *module, const char *id, hw_device_t **device) {
+  (void)module;
+
+  if (!g_real_module || !g_real_module->methods || !g_real_module->methods->open) {
+    LOGE("stock hwcomposer not available at %s", kRealLib);
+    return -EINVAL;
+  }
+
+  int rc = g_real_module->methods->open(g_real_module, id, device);
+  if (rc != 0 || !device || !*device) {
+    return rc;
+  }
+
+  /* hwc2_device_t has a stable two-field layout: common + getFunction. */
+  hwc2_device_t *hwc2 = (hwc2_device_t *)*device;
+  if (hwc2->getFunction) {
+    g_real_get_function = hwc2->getFunction;
+    hwc2->getFunction = shim_get_function;
+    LOGI("hooked getFunction on device %p", (void *)hwc2);
+  } else {
+    LOGE("stock device has no getFunction, not hooking");
+  }
+
+  return rc;
+}
+
+__attribute__((constructor)) static void shim_init(void) {
+  g_real_handle = dlopen(kRealLib, RTLD_NOW | RTLD_LOCAL);
+  if (!g_real_handle) {
+    LOGE("dlopen(%s) failed: %s", kRealLib, dlerror());
+    return;
+  }
+
+  g_real_module = (hw_module_t *)dlsym(g_real_handle, HAL_MODULE_INFO_SYM_AS_STR);
+  if (g_real_module) {
+    HMI.tag = g_real_module->tag;
+    HMI.module_api_version = g_real_module->module_api_version;
+    HMI.hal_api_version = g_real_module->hal_api_version;
+  }
+
+  const void *vtable = dlsym(g_real_handle, kSymVtableBuiltIn);
+  if (vtable) {
+    /* [offset_to_top][typeinfo][first virtual function] ... */
+    g_builtin_vptr = (const uint8_t *)vtable + 2 * sizeof(void *);
+  } else {
+    LOGE("%s missing", kSymVtableBuiltIn);
+  }
+
+  g_set_fb_res = (set_resolution_fn)dlsym(g_real_handle, kSymSetFrameBufferResolution);
+  g_set_mixer_res = (set_resolution_fn)dlsym(g_real_handle, kSymSetMixerResolution);
+
+  if (!g_set_fb_res) {
+    LOGE("%s missing", kSymSetFrameBufferResolution);
+  }
+  if (!g_set_mixer_res) {
+    LOGE("%s missing", kSymSetMixerResolution);
+  }
+
+  LOGI("loaded, stock module=%s fb=%s mixer=%s vtable=%s", g_real_module ? "ok" : "MISSING",
+       g_set_fb_res ? "ok" : "MISSING", g_set_mixer_res ? "ok" : "MISSING",
+       g_builtin_vptr ? "ok" : "MISSING");
+}

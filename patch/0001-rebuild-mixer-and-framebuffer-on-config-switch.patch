@@ -1,0 +1,24 @@
+diff --git a/sdm/libs/hwc2/hwc_display_primary.cpp b/sdm/libs/hwc2/hwc_display_primary.cpp
+index 7b01563..beeda7c 100644
+--- a/sdm/libs/hwc2/hwc_display_primary.cpp
++++ b/sdm/libs/hwc2/hwc_display_primary.cpp
+@@ -248,6 +248,19 @@ HWC2::Error HWCDisplayPrimary::Validate(uint32_t *out_num_types, uint32_t *out_n
+       // Reset the display config with active config
+       display_intf_->GetActiveConfig(&display_config_);
+     }
++
++    // The config we just activated may have a different resolution than the one
++    // the display was initialised with (e.g. rear 720x1520 vs main 1080x2280).
++    // SetActiveConfig() only reprograms the DSI timing: the layer mixer and the
++    // framebuffer keep the resolution they were created with at init, so the
++    // composition ends up squeezed into the top-left corner of the panel.
++    // Rebuild both so they match the config that is now active.
++    DisplayConfigVariableInfo var_info = {};
++    if (display_intf_->GetConfig(display_config_, &var_info) == kErrorNone &&
++        var_info.x_pixels && var_info.y_pixels) {
++      SetFrameBufferResolution(var_info.x_pixels, var_info.y_pixels);
++      SetMixerResolution(var_info.x_pixels, var_info.y_pixels);
++    }
+   }
+   // Fill in the remaining blanks in the layers and add them to the SDM layerstack
+   BuildLayerStack();

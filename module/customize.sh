@@ -1,0 +1,34 @@
+#!/system/bin/sh
+# Magisk installer hook.
+#
+# The shim cannot ship the stock HAL (it is proprietary), so stash a copy of it
+# next to the shim at install time. At install time the module is not mounted
+# yet, so /vendor/lib64/hw/hwcomposer.qcom.so is still the untouched stock
+# library.
+
+ui_print "- nx616j dual-screen HWC shim"
+
+STOCK="/vendor/lib64/hw/hwcomposer.qcom.so"
+STASH="$MODPATH/system/vendor/lib64/hw/hwcomposer.qcom.real.so"
+
+if [ -f "$STOCK" ]; then
+  STOCK_SIZE=$(stat -c %s "$STOCK" 2>/dev/null || echo 0)
+  # The stock library is ~292 KB; the shim is ~25 KB. Anything smaller means we
+  # are looking at our own shim (reinstall over an active module) or at nothing.
+  if [ "$STOCK_SIZE" -gt 100000 ]; then
+    cp -f "$STOCK" "$STASH"
+    ui_print "- stashed stock HAL (${STOCK_SIZE} bytes)"
+  else
+    ui_print "! stock HAL looks replaced (${STOCK_SIZE} bytes), keeping existing copy"
+  fi
+fi
+
+if [ ! -f "$STASH" ]; then
+  abort "! no stock hwcomposer.qcom.so copy available - disable this module, reboot, then reinstall"
+fi
+
+set_perm_recursive "$MODPATH" 0 0 0755 0644
+set_perm "$STASH" 0 0 0644
+set_perm "$MODPATH/system/vendor/lib64/hw/hwcomposer.qcom.so" 0 0 0644
+
+ui_print "- installed; reboot to apply"

@@ -1,0 +1,75 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  shim:
+    name: build hwcomposer shim
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Locate NDK
+        run: |
+          set -euo pipefail
+          NDK="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          if [ -z "$NDK" ] || [ ! -d "$NDK" ]; then
+            echo "no NDK found on runner" >&2
+            exit 1
+          fi
+          echo "NDK=$NDK" >> "$GITHUB_ENV"
+          echo "using $NDK"
+
+      - name: Compile
+        run: |
+          set -euo pipefail
+          TOOLCHAIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          mkdir -p build
+          "$TOOLCHAIN/aarch64-linux-android33-clang" \
+            -shared -fPIC -O2 -g0 \
+            -Wall -Wextra -Wno-cast-function-type -Wno-pedantic \
+            -Ishim \
+            -o build/hwcomposer.qcom.so \
+            shim/hwc_wrap.c \
+            -ldl -llog
+          "$TOOLCHAIN/llvm-strip" --strip-unneeded build/hwcomposer.qcom.so
+          file build/hwcomposer.qcom.so
+          "$TOOLCHAIN/llvm-readelf" --dyn-syms build/hwcomposer.qcom.so | grep -E ' HMI$| shim_open'
+
+      - name: Package Magisk module
+        run: |
+          set -euo pipefail
+          VER="$(sed -n 's/^version=//p' module/module.prop)"
+          rm -rf stage dist
+          mkdir -p stage/system/vendor/lib64/hw dist
+          cp module/module.prop module/customize.sh stage/
+          cp build/hwcomposer.qcom.so stage/system/vendor/lib64/hw/
+          chmod 0644 stage/module.prop stage/customize.sh stage/system/vendor/lib64/hw/hwcomposer.qcom.so
+          OUT="dist/nx616j-hwc-dualscreen-${VER}.zip"
+          ( cd stage && zip -r9 "../$OUT" . )
+          unzip -l "$OUT"
+          sha256sum "$OUT" | tee "$OUT.sha256"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nx616j-hwc-dualscreen
+          path: |
+            dist/*.zip
+            dist/*.sha256
+          if-no-files-found: error
+
+      - name: Attach to release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/*.zip
+            dist/*.sha256
