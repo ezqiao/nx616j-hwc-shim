@@ -82,6 +82,32 @@ static void mark(const char *name) {
   prctl(PR_SET_NAME, name, 0, 0, 0);
 }
 
+/*
+ * And because a thread can only hold one name, keep a counter block too. It is
+ * exported, so its address is base(.so) + st_value and root can read it straight
+ * out of /proc/<pid>/mem while the HAL is running.
+ */
+__attribute__((visibility("default"))) volatile uint64_t hwcshim_state[16];
+
+enum {
+  ST_CTOR = 0,
+  ST_OPEN,
+  ST_HOOKED,
+  ST_GETFN_CALLS,
+  ST_INTERCEPT_22,
+  ST_INTERCEPT_64,
+  ST_TPL_22,
+  ST_TPL_64,
+  ST_DISPLAY_OFFSET,
+  ST_SETFB_CALLS,
+  ST_SETFB_RC,
+  ST_SETMIX_CALLS,
+  ST_SETMIX_RC,
+  ST_LAST_DESCRIPTOR,
+  ST_SCAN_HITS,
+  ST_MAGIC = 15,
+};
+
 static const char *kRealLib = "/vendor/lib64/hw/hwcomposer.qcom.real.so";
 
 /* Verified on device with: readelf --dyn-syms /vendor/lib64/hw/hwcomposer.qcom.so */
@@ -177,6 +203,8 @@ static void *find_display0(void *session) {
     uintptr_t vptr = (uintptr_t)read_ptr(fd, (uintptr_t)candidate);
     if (vptr == vt || vptr == vt + sizeof(void *)) {
       found = candidate;
+      hwcshim_state[ST_DISPLAY_OFFSET] = off;
+      hwcshim_state[ST_SCAN_HITS]++;
       LOGI("HWCDisplay found at session+0x%lx (vptr=%lx)", (unsigned long)off,
            (unsigned long)vptr);
       break;
@@ -278,6 +306,8 @@ static void after_config_change(hwc2_device_t *device, hwc2_display_t display,
 
   if (g_set_fb_res) {
     int err = g_set_fb_res(g_display0, w, h);
+    hwcshim_state[ST_SETFB_CALLS]++;
+    hwcshim_state[ST_SETFB_RC] = (uint64_t)(int64_t)err;
     LOGI("SetFrameBufferResolution(%ux%u) -> %d", w, h, err);
   } else {
     LOGE("SetFrameBufferResolution not resolvable");
@@ -285,6 +315,8 @@ static void after_config_change(hwc2_device_t *device, hwc2_display_t display,
 
   if (g_set_mixer_res) {
     int err = g_set_mixer_res(g_display0, w, h);
+    hwcshim_state[ST_SETMIX_CALLS]++;
+    hwcshim_state[ST_SETMIX_RC] = (uint64_t)(int64_t)err;
     LOGI("SetMixerResolution(%ux%u) -> %d", w, h, err);
   } else {
     LOGE("SetMixerResolution not resolvable");
@@ -295,6 +327,7 @@ static int32_t shim_set_active_config(hwc2_device_t *device, hwc2_display_t disp
                                       hwc2_config_t config) {
   int32_t rc = g_real_set_active_config(device, display, config);
   LOGI("set_active_config(display=%llu config=%u) -> %d", (unsigned long long)display, config, rc);
+  hwcshim_state[ST_TPL_22]++;
   mark("hwcshim-t22");
   probe("hwcshim: TRAMPOLINE 22\n");
 
@@ -309,6 +342,7 @@ static int32_t shim_set_active_config_wc(hwc2_device_t *device, hwc2_display_t d
   int32_t rc = g_real_set_active_config_wc(device, display, config, constraints, timeline);
   LOGI("set_active_config_wc(display=%llu config=%u) -> %d", (unsigned long long)display, config,
        rc);
+  hwcshim_state[ST_TPL_64]++;
   mark("hwcshim-t64");
   probe("hwcshim: TRAMPOLINE 64\n");
 
@@ -320,8 +354,11 @@ static int32_t shim_set_active_config_wc(hwc2_device_t *device, hwc2_display_t d
 
 static hwc2_function_pointer_t shim_get_function(hwc2_device_t *device, int32_t descriptor) {
   hwc2_function_pointer_t fn = g_real_get_function(device, descriptor);
+  hwcshim_state[ST_GETFN_CALLS]++;
+  hwcshim_state[ST_LAST_DESCRIPTOR] = (uint64_t)(int64_t)descriptor;
 
   if (descriptor == HWC2_FUNCTION_SET_ACTIVE_CONFIG) {
+    hwcshim_state[ST_INTERCEPT_22]++;
     g_real_set_active_config = (set_active_config_fn)fn;
     LOGI("intercepting HWC2_FUNCTION_SET_ACTIVE_CONFIG");
     probe("hwcshim: INTERCEPT 22\n");
@@ -329,6 +366,7 @@ static hwc2_function_pointer_t shim_get_function(hwc2_device_t *device, int32_t 
   }
 
   if (descriptor == HWC2_FUNCTION_SET_ACTIVE_CONFIG_WITH_CONSTRAINTS) {
+    hwcshim_state[ST_INTERCEPT_64]++;
     g_real_set_active_config_wc = (set_active_config_wc_fn)fn;
     LOGI("intercepting HWC2_FUNCTION_SET_ACTIVE_CONFIG_WITH_CONSTRAINTS");
     probe("hwcshim: INTERCEPT 64\n");
@@ -341,6 +379,7 @@ static hwc2_function_pointer_t shim_get_function(hwc2_device_t *device, int32_t 
 
 static int shim_open(const hw_module_t *module, const char *id, hw_device_t **device) {
   (void)module;
+  hwcshim_state[ST_OPEN]++;
   mark("hwcshim-open");
   probe("hwcshim: open called\n");
 
@@ -362,6 +401,7 @@ static int shim_open(const hw_module_t *module, const char *id, hw_device_t **de
     g_real_get_function = hwc2->getFunction;
     hwc2->getFunction = shim_get_function;
     LOGI("hooked getFunction on device %p", (void *)hwc2);
+    hwcshim_state[ST_HOOKED]++;
     mark("hwcshim-hooked");
     probe("hwcshim: hooked getFunction\n");
   } else {
@@ -373,6 +413,7 @@ static int shim_open(const hw_module_t *module, const char *id, hw_device_t **de
 }
 
 __attribute__((constructor)) static void shim_init(void) {
+  hwcshim_state[ST_CTOR]++;
   mark("hwcshim-init");
   probe("hwcshim: ctor start\n");
   g_real_handle = dlopen(kRealLib, RTLD_NOW | RTLD_LOCAL);
@@ -411,5 +452,6 @@ __attribute__((constructor)) static void shim_init(void) {
   LOGI("loaded, stock module=%s fb=%s mixer=%s vtable=%s", g_real_module ? "ok" : "MISSING",
        g_set_fb_res ? "ok" : "MISSING", g_set_mixer_res ? "ok" : "MISSING",
        g_builtin_vptr ? "ok" : "MISSING");
+  hwcshim_state[ST_MAGIC] = 0x5348494DULL; /* "SHIM" */
   probe(g_real_module ? "hwcshim: ctor ok\n" : "hwcshim: ctor NO MODULE\n");
 }
