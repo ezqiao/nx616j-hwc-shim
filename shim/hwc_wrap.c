@@ -62,6 +62,19 @@
 #define LOGW(...) __android_log_print(ANDROID_LOG_WARN, TAG, __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, TAG, __VA_ARGS__)
 
+/*
+ * __android_log_print() is silent for this process: the HAL's own SDM tag shows
+ * up in logcat, ours does not, which means the runtime never reaches these
+ * calls (or liblog drops them before logd is up). Write the same text to stderr
+ * as well - init redirects a service's stderr to logd/kmsg, so it shows up
+ * without any logging machinery of ours.
+ */
+static void probe(const char *msg) {
+  size_t len = strlen(msg);
+  ssize_t ignored = write(STDERR_FILENO, msg, len);
+  (void)ignored;
+}
+
 static const char *kRealLib = "/vendor/lib64/hw/hwcomposer.qcom.real.so";
 
 /* Verified on device with: readelf --dyn-syms /vendor/lib64/hw/hwcomposer.qcom.so */
@@ -211,6 +224,15 @@ static void resolution_for(hwc2_config_t config, uint32_t *w, uint32_t *h) {
   }
 }
 
+static void probe_desc(const char *what, int32_t value) {
+  char buf[64];
+  int n = snprintf(buf, sizeof(buf), "hwcshim: %s %d\n", what, (int)value);
+  if (n > 0) {
+    ssize_t ignored = write(STDERR_FILENO, buf, (size_t)n);
+    (void)ignored;
+  }
+}
+
 /*
  * Runs after the stock code has programmed the new DSI timing. The stock blob
  * already resizes the layer mixer on a timing change (its own log shows
@@ -232,8 +254,10 @@ static void after_config_change(hwc2_device_t *device, hwc2_display_t display,
   }
   if (!g_display0) {
     LOGE("HWCDisplay not located, leaving stock behaviour alone");
+    probe("hwcshim: NO DISPLAY OBJECT\n");
     return;
   }
+  probe("hwcshim: display object ok\n");
 
   uint32_t w = 0;
   uint32_t h = 0;
@@ -262,6 +286,7 @@ static int32_t shim_set_active_config(hwc2_device_t *device, hwc2_display_t disp
                                       hwc2_config_t config) {
   int32_t rc = g_real_set_active_config(device, display, config);
   LOGI("set_active_config(display=%llu config=%u) -> %d", (unsigned long long)display, config, rc);
+  probe("hwcshim: TRAMPOLINE 22\n");
 
   if (rc == 0) {
     after_config_change(device, display, config);
@@ -274,6 +299,7 @@ static int32_t shim_set_active_config_wc(hwc2_device_t *device, hwc2_display_t d
   int32_t rc = g_real_set_active_config_wc(device, display, config, constraints, timeline);
   LOGI("set_active_config_wc(display=%llu config=%u) -> %d", (unsigned long long)display, config,
        rc);
+  probe("hwcshim: TRAMPOLINE 64\n");
 
   if (rc == 0) {
     after_config_change(device, display, config);
@@ -287,28 +313,34 @@ static hwc2_function_pointer_t shim_get_function(hwc2_device_t *device, int32_t 
   if (descriptor == HWC2_FUNCTION_SET_ACTIVE_CONFIG) {
     g_real_set_active_config = (set_active_config_fn)fn;
     LOGI("intercepting HWC2_FUNCTION_SET_ACTIVE_CONFIG");
+    probe("hwcshim: INTERCEPT 22\n");
     return (hwc2_function_pointer_t)shim_set_active_config;
   }
 
   if (descriptor == HWC2_FUNCTION_SET_ACTIVE_CONFIG_WITH_CONSTRAINTS) {
     g_real_set_active_config_wc = (set_active_config_wc_fn)fn;
     LOGI("intercepting HWC2_FUNCTION_SET_ACTIVE_CONFIG_WITH_CONSTRAINTS");
+    probe("hwcshim: INTERCEPT 64\n");
     return (hwc2_function_pointer_t)shim_set_active_config_wc;
   }
 
+  probe_desc("descriptor", descriptor);
   return fn;
 }
 
 static int shim_open(const hw_module_t *module, const char *id, hw_device_t **device) {
   (void)module;
+  probe("hwcshim: open called\n");
 
   if (!g_real_module || !g_real_module->methods || !g_real_module->methods->open) {
     LOGE("stock hwcomposer not available at %s", kRealLib);
+    probe("hwcshim: open NO REAL MODULE\n");
     return -EINVAL;
   }
 
   int rc = g_real_module->methods->open(g_real_module, id, device);
   if (rc != 0 || !device || !*device) {
+    probe("hwcshim: open real failed\n");
     return rc;
   }
 
@@ -318,19 +350,24 @@ static int shim_open(const hw_module_t *module, const char *id, hw_device_t **de
     g_real_get_function = hwc2->getFunction;
     hwc2->getFunction = shim_get_function;
     LOGI("hooked getFunction on device %p", (void *)hwc2);
+    probe("hwcshim: hooked getFunction\n");
   } else {
     LOGE("stock device has no getFunction, not hooking");
+    probe("hwcshim: open NO getFunction\n");
   }
 
   return rc;
 }
 
 __attribute__((constructor)) static void shim_init(void) {
+  probe("hwcshim: ctor start\n");
   g_real_handle = dlopen(kRealLib, RTLD_NOW | RTLD_LOCAL);
   if (!g_real_handle) {
     LOGE("dlopen(%s) failed: %s", kRealLib, dlerror());
+    probe("hwcshim: ctor dlopen FAILED\n");
     return;
   }
+  probe("hwcshim: ctor dlopen ok\n");
 
   g_real_module = (hw_module_t *)dlsym(g_real_handle, HAL_MODULE_INFO_SYM_AS_STR);
   if (g_real_module) {
@@ -360,4 +397,5 @@ __attribute__((constructor)) static void shim_init(void) {
   LOGI("loaded, stock module=%s fb=%s mixer=%s vtable=%s", g_real_module ? "ok" : "MISSING",
        g_set_fb_res ? "ok" : "MISSING", g_set_mixer_res ? "ok" : "MISSING",
        g_builtin_vptr ? "ok" : "MISSING");
+  probe(g_real_module ? "hwcshim: ctor ok\n" : "hwcshim: ctor NO MODULE\n");
 }

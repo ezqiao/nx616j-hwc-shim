@@ -11,15 +11,26 @@ ui_print "- nx616j dual-screen HWC shim"
 STOCK="/vendor/lib64/hw/hwcomposer.qcom.so"
 STASH="$MODPATH/system/vendor/lib64/hw/hwcomposer.qcom.real.so"
 
-if [ -f "$STOCK" ]; then
+# On an upgrade the module is already mounted, so $STOCK is our own shim and the
+# only copy of the stock library is the one stashed by the previous version.
+# Look for that before falling back to the vendor partition.
+MODID_GUESS=nx616j_hwc_dualscreen
+for OLD in "/data/adb/modules/$MODID_GUESS" "/data/adb/modules_update/$MODID_GUESS"; do
+  [ -f "$OLD/system/vendor/lib64/hw/hwcomposer.qcom.real.so" ] || continue
+  cp -f "$OLD/system/vendor/lib64/hw/hwcomposer.qcom.real.so" "$STASH"
+  ui_print "- reused stashed stock HAL from $OLD"
+  break
+done
+
+if [ ! -f "$STASH" ] && [ -f "$STOCK" ]; then
   STOCK_SIZE=$(stat -c %s "$STOCK" 2>/dev/null || echo 0)
-  # The stock library is ~292 KB; the shim is ~25 KB. Anything smaller means we
+  # The stock library is ~292 KB; the shim is ~9 KB. Anything smaller means we
   # are looking at our own shim (reinstall over an active module) or at nothing.
   if [ "$STOCK_SIZE" -gt 100000 ]; then
     cp -f "$STOCK" "$STASH"
     ui_print "- stashed stock HAL (${STOCK_SIZE} bytes)"
   else
-    ui_print "! stock HAL looks replaced (${STOCK_SIZE} bytes), keeping existing copy"
+    ui_print "! stock HAL looks replaced (${STOCK_SIZE} bytes), no stash available"
   fi
 fi
 
