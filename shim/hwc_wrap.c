@@ -71,6 +71,9 @@ static const char *kSymVtableBuiltIn = "_ZTVN3sdm17HWCDisplayBuiltInE";
 
 typedef int (*set_resolution_fn)(void *self, uint32_t w, uint32_t h);
 typedef int32_t (*set_active_config_fn)(hwc2_device_t *, hwc2_display_t, hwc2_config_t);
+/* Same as above plus the vsync-period constraints and the resulting timeline. */
+typedef int32_t (*set_active_config_wc_fn)(hwc2_device_t *, hwc2_display_t, hwc2_config_t,
+                                           void *, void *);
 typedef hwc2_function_pointer_t (*get_function_fn)(hwc2_device_t *, int32_t);
 
 static void *g_real_handle;
@@ -80,10 +83,13 @@ static set_resolution_fn g_set_fb_res;
 static set_resolution_fn g_set_mixer_res;
 static get_function_fn g_real_get_function;
 static set_active_config_fn g_real_set_active_config;
+static set_active_config_wc_fn g_real_set_active_config_wc;
 static void *g_display0;
 
 static int32_t shim_set_active_config(hwc2_device_t *device, hwc2_display_t display,
                                       hwc2_config_t config);
+static int32_t shim_set_active_config_wc(hwc2_device_t *device, hwc2_display_t display,
+                                         hwc2_config_t config, void *constraints, void *timeline);
 static hwc2_function_pointer_t shim_get_function(hwc2_device_t *device, int32_t descriptor);
 static int shim_open(const hw_module_t *module, const char *id, hw_device_t **device);
 
@@ -137,16 +143,22 @@ static void *find_display0(void *session) {
     return NULL;
   }
 
+  /* The vptr of a single-inheritance object points at the first virtual
+   * function slot, i.e. vtable + 2 pointers; with a secondary base it can sit
+   * one slot further along. Accept either. */
   void *found = NULL;
   const uintptr_t base = (uintptr_t)session;
+  const uintptr_t vt = (uintptr_t)g_builtin_vptr;
   for (uintptr_t off = sizeof(void *); off < 16384; off += sizeof(void *)) {
     void *candidate = read_ptr(fd, base + off);
     if (!candidate || (uintptr_t)candidate < 0x1000) {
       continue;
     }
-    if (read_ptr(fd, (uintptr_t)candidate) == g_builtin_vptr) {
+    uintptr_t vptr = (uintptr_t)read_ptr(fd, (uintptr_t)candidate);
+    if (vptr == vt || vptr == vt + sizeof(void *)) {
       found = candidate;
-      LOGI("HWCDisplay found at session+0x%lx", (unsigned long)off);
+      LOGI("HWCDisplay found at session+0x%lx (vptr=%lx)", (unsigned long)off,
+           (unsigned long)vptr);
       break;
     }
   }
@@ -199,13 +211,20 @@ static void resolution_for(hwc2_config_t config, uint32_t *w, uint32_t *h) {
   }
 }
 
-static int32_t shim_set_active_config(hwc2_device_t *device, hwc2_display_t display,
-                                      hwc2_config_t config) {
-  int32_t rc = g_real_set_active_config(device, display, config);
-  LOGI("set_active_config(display=%llu config=%u) -> %d", (unsigned long long)display, config, rc);
-
-  if (rc != 0 || display != 0) {
-    return rc;
+/*
+ * Runs after the stock code has programmed the new DSI timing. The stock blob
+ * already resizes the layer mixer on a timing change (its own log shows
+ * `UpdateMixerAttributes: Mixer WxH 720x1520`), but it never touches the
+ * framebuffer, which stays at the 1080x2280 it was created with. The composition
+ * is then drawn into the top-left 720x1520 of that buffer and scaled into the
+ * panel, which is why everything came out at 2/3 scale with black on the right
+ * and bottom. Resize the framebuffer to match, then ask for the mixer too in
+ * case a build ever stops doing it on its own.
+ */
+static void after_config_change(hwc2_device_t *device, hwc2_display_t display,
+                                hwc2_config_t config) {
+  if (display != 0) {
+    return;
   }
 
   if (!g_display0) {
@@ -213,7 +232,7 @@ static int32_t shim_set_active_config(hwc2_device_t *device, hwc2_display_t disp
   }
   if (!g_display0) {
     LOGE("HWCDisplay not located, leaving stock behaviour alone");
-    return rc;
+    return;
   }
 
   uint32_t w = 0;
@@ -221,7 +240,7 @@ static int32_t shim_set_active_config(hwc2_device_t *device, hwc2_display_t disp
   resolution_for(config, &w, &h);
   if (!w || !h) {
     LOGW("no resolution mapped for config %u", config);
-    return rc;
+    return;
   }
 
   if (g_set_fb_res) {
@@ -237,7 +256,28 @@ static int32_t shim_set_active_config(hwc2_device_t *device, hwc2_display_t disp
   } else {
     LOGE("SetMixerResolution not resolvable");
   }
+}
 
+static int32_t shim_set_active_config(hwc2_device_t *device, hwc2_display_t display,
+                                      hwc2_config_t config) {
+  int32_t rc = g_real_set_active_config(device, display, config);
+  LOGI("set_active_config(display=%llu config=%u) -> %d", (unsigned long long)display, config, rc);
+
+  if (rc == 0) {
+    after_config_change(device, display, config);
+  }
+  return rc;
+}
+
+static int32_t shim_set_active_config_wc(hwc2_device_t *device, hwc2_display_t display,
+                                         hwc2_config_t config, void *constraints, void *timeline) {
+  int32_t rc = g_real_set_active_config_wc(device, display, config, constraints, timeline);
+  LOGI("set_active_config_wc(display=%llu config=%u) -> %d", (unsigned long long)display, config,
+       rc);
+
+  if (rc == 0) {
+    after_config_change(device, display, config);
+  }
   return rc;
 }
 
@@ -248,6 +288,12 @@ static hwc2_function_pointer_t shim_get_function(hwc2_device_t *device, int32_t 
     g_real_set_active_config = (set_active_config_fn)fn;
     LOGI("intercepting HWC2_FUNCTION_SET_ACTIVE_CONFIG");
     return (hwc2_function_pointer_t)shim_set_active_config;
+  }
+
+  if (descriptor == HWC2_FUNCTION_SET_ACTIVE_CONFIG_WITH_CONSTRAINTS) {
+    g_real_set_active_config_wc = (set_active_config_wc_fn)fn;
+    LOGI("intercepting HWC2_FUNCTION_SET_ACTIVE_CONFIG_WITH_CONSTRAINTS");
+    return (hwc2_function_pointer_t)shim_set_active_config_wc;
   }
 
   return fn;

@@ -61,5 +61,8 @@ typedef struct hwc2_device {
 
 /* hwc2_function_descriptor_t: 0 = INVALID, entries are sequential. */
 #define HWC2_FUNCTION_SET_ACTIVE_CONFIG 22
+/* SurfaceFlinger prefers this one whenever the display advertises it, so the
+ * plain setActiveConfig above is often never called at all. */
+#define HWC2_FUNCTION_SET_ACTIVE_CONFIG_WITH_CONSTRAINTS 64
 
 #endif /* HWC_SHIM_ABI_H */
