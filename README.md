@@ -9,6 +9,7 @@ Everything here is userspace only — no kernel change, no full-ROM rebuild.
 
 - **Target:** LineageOS 22.2 (Android 15), `nx616j`, stock kernel 4.9
 - **Result:** `hwcomposer.qcom.so` wrapper, shipped as a Magisk module
+- **App:** one button to swap panels — see [the app](#the-app)
 - **Build:** GitHub Actions, ~1 minute, no Android source tree required
 - **Status:** verified on a real nx616j — rear panel fills, both directions
 
@@ -168,6 +169,38 @@ setprop persist.hwcshim.cfg0 1080x2280
 setprop persist.hwcshim.cfg1 720x1520
 ```
 
+## The app
+
+Typing a command to swap panels is a silly way to use a dual-screen phone, so
+`app/` builds a small app: it shows which panel is live and switches on one tap.
+
+It is not a reimplementation. The app ships `tools/nx_display.sh` inside the APK
+as an asset, writes it to `/data/local/tmp/nx616j_panel.sh` through `su`, runs it
+and prints what it said. One implementation, so the module and the app can never
+disagree about which sysfs value or display config means what.
+
+- Root is required (Magisk); the first tap pops the usual prompt.
+- A switch takes ~15 s, because the panel is only sampled while the dsi bridge
+  enables it — the helper turns the screen off, writes, turns it back on, then
+  moves the display config.
+- Built in CI with `aapt2` → `javac` → `d8` → `apksigner`, no Gradle and no
+  AndroidX: see `app/build.sh`, about 30 s.
+- `app/keystore/release.jks` is committed so that updates keep the same
+  signature, with the password in the workflow. It signs nothing but this app,
+  and it is not a secret worth protecting — re-key if you fork.
+
+```sh
+adb install -r nx616j-panel-1.0.apk
+```
+
+The activity also takes the panel as an extra, which is how this was tested
+without tapping anything:
+
+```sh
+adb shell am start -n com.ezqiao.nx616j.panel/.MainActivity --es mode rear
+adb shell am start -n com.ezqiao.nx616j.panel/.MainActivity --es mode main
+```
+
 ## Verified on device
 
 LineageOS 22.2 (Android 15), `nx616j`, Magisk 31.1, module installed, clean boot,
@@ -256,6 +289,8 @@ shim/hwc_abi.h         minimal hw_module_t / hw_device_t / hwc2_device_t layout
 module/                Magisk module: customize.sh, post-fs-data.sh, service.sh,
                        sepolicy.rule
 tools/nx_display.sh    panel switch helper (panel + config + density)
+app/                   panel switch app: one activity, no AndroidX, no Gradle
+app/build.sh           aapt2 -> javac -> d8 -> apksigner
 patch/                 upstream source patch for LineageOS Gerrit (track B)
 docs/track-b.md        how to submit track B
 ```

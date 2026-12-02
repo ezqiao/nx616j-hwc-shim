@@ -76,3 +76,46 @@ jobs:
           files: |
             dist/*.zip
             dist/*.sha256
+
+  app:
+    name: build panel app
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Keystore
+        run: |
+          set -euo pipefail
+          mkdir -p app/keystore
+          if [ ! -f app/keystore/release.jks ]; then
+            keytool -genkeypair \
+              -keystore app/keystore/release.jks \
+              -alias nx616j -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass nx616j-panel -keypass nx616j-panel \
+              -dname "CN=nx616j dual screen, O=ezqiao, C=CN"
+            echo "key generated (commit app/keystore/release.jks to keep it)"
+            echo "NEW_KEYSTORE=1" >> "$GITHUB_ENV"
+          fi
+
+      - name: Recover keystore from the first run
+        if: env.NEW_KEYSTORE == '1'
+        uses: actions/upload-artifact@v4
+        with:
+          name: keystore-first-run
+          path: app/keystore/release.jks
+          retention-days: 3
+
+      - name: Build apk
+        run: sh app/build.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nx616j-panel-apk
+          path: app/build/*.apk
+          if-no-files-found: error
+
+      - name: Attach to release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: app/build/*.apk
