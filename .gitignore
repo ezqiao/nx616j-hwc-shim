@@ -1,6 +1,7 @@
 build/
 dist/
 stage/
+.verify/
 *.o
 *.so
 !shim/*.so

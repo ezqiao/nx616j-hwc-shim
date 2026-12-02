@@ -7,6 +7,8 @@
 #
 #   1. panel routing   /sys/kernel/lcd_enhance/lcd_state
 #                      2 = primary panel, 3 = rear panel   (0/1/4 are rejected)
+#                      The bridge rewrites it to 0/1 once the panel is up, so a
+#                      read-back of 0 means primary and 1 means rear.
 #                      The dsi bridge samples it while enabling, so the write
 #                      must happen with the screen off.
 #   2. display config  SurfaceFlinger transaction 1035 <config id>
@@ -31,6 +33,17 @@ die() { echo "$*" >&2; exit 1; }
 
 screen_state() {
   dumpsys display 2>/dev/null | grep -o 'state [A-Z]*' | head -1 | awk '{print $2}'
+}
+
+# lcd_state takes 2 (primary) and 3 (rear) as *requests*, but the dsi bridge
+# rewrites the file to 0 (primary) or 1 (rear) once it has programmed the panel.
+# Both encodings therefore mean the same panel and both show up on read.
+panel_name() {  # $1 = raw lcd_state
+  case "$1" in
+    0|2) echo "primary panel" ;;
+    1|3) echo "rear panel" ;;
+    *)   echo "unknown" ;;
+  esac
 }
 
 wake_screen() {
@@ -92,7 +105,8 @@ case "$1" in
     ;;
 
   state)
-    echo "lcd_state = $(cat "$LCD")    (2 = primary panel, 3 = rear panel)"
+    raw=$(cat "$LCD")
+    echo "lcd_state = $raw    ($(panel_name "$raw"))"
     echo "screen    = $(screen_state)"
     wm size
     wm density
@@ -105,4 +119,5 @@ case "$1" in
     ;;
 esac
 
-echo "ok: lcd_state=$(cat "$LCD")  $(wm size | tail -1 | tr -d '\r')  |  $(wm density | tail -1 | tr -d '\r')"
+raw=$(cat "$LCD")
+echo "ok: $(panel_name "$raw")  lcd_state=$raw  $(wm size | tail -1 | tr -d '\r')  |  $(wm density | tail -1 | tr -d '\r')"

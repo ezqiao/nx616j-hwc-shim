@@ -127,6 +127,11 @@ happens with the screen off (`input keyevent 223` … `224`). The display config
 must come *after* the panel is up: it is validated against the panel in use, and
 the wrapper sizes the framebuffer from the resulting config.
 
+Note that `2`/`3` are the values you **write**; once the bridge has programmed a
+panel it rewrites the file to `0` (primary) or `1` (rear). Reading the sysfs node
+therefore tells you what is *applied*, not what you asked for — `state` maps both
+encodings. A freshly booted device reads `0`.
+
 `cmd display set-user-preferred-display-mode` looks like the right call but only
 records a preference on this build — it never reaches SurfaceFlinger, which is
 why the helper uses the transaction directly.
@@ -162,6 +167,34 @@ Override the config → resolution map if yours differs:
 setprop persist.hwcshim.cfg0 1080x2280
 setprop persist.hwcshim.cfg1 720x1520
 ```
+
+## Verified on device
+
+LineageOS 22.2 (Android 15), `nx616j`, Magisk 27, module installed, clean boot,
+then two full `main → rear → main` cycles. Numbers read out of the running HAL
+with `probe_state.sh`:
+
+| | boot (primary) | after `rear` | after `main` | after a second round trip |
+|---|---|---|---|---|
+| `HWCSHIM_ST_CFG_SEEN` | 0 | 1 | 0 | 1 → 0 |
+| `HWCSHIM_ST_SETFB_CALLS` | 0 | 1 | 2 | 3 → 4 |
+| `HWCSHIM_ST_SETFB_RC` | — | 0 | 0 | 0 |
+| `wm size` | 1080×2280 | 720×1520 | 1080×2280 | 720×1520 / 1080×2280 |
+| `wm density` | 440 | 320 | 440 | 320 / 440 |
+| `screencap` | 1080×2280 | 720×1520 | 1080×2280 | 720×1520 / 1080×2280 |
+
+Every `SETFB_RC` was `0`, both directions, and the captured frames are bit-exact
+the panel's own resolution — no letterboxing, no scaling. The watcher had run
+3000+ polls at that point without a single failure (`ST_POLL_TICKS` ==
+`ST_POLL_OK`).
+
+| rear panel (720×1520) | primary panel (1080×2280) |
+|---|---|
+| ![rear panel](docs/rear-panel.png) | ![primary panel](docs/primary-panel.png) |
+
+Both screenshots are raw `screencap` output, not photos of the device — which is
+the point: the composition is 720×1520 when the rear panel is up, so the panel
+has nothing to crop.
 
 ## Uninstall / recover
 
