@@ -138,16 +138,19 @@ restore_brightness() {
 
 case "$1" in
   main)
+    # Density first: setting it is a configuration change, and the activity
+    # relaunch is the slow part. Doing it before the panel moves hides it behind
+    # the switch instead of leaving the new panel at the wrong dpi for a second.
+    wm density reset
     switch_panel 2
     set_config 1080 2280
-    wm density reset
     restore_brightness
     ;;
 
   rear)
+    wm density 320
     switch_panel 3
     set_config 720 1520
-    wm density 320
     restore_brightness
     ;;
 

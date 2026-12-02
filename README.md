@@ -115,14 +115,18 @@ su -c 'sh /data/local/tmp/nx_display.sh state'   # what is active now
 The installer copies the helper to `/data/local/tmp/nx_display.sh`; the source is
 `tools/nx_display.sh`.
 
-It does four things in order, because all four have to agree:
+It does four things, in this order:
 
 | step | primary panel | rear panel |
 |---|---|---|
+| density | `wm density reset` (440) | `wm density 320` |
 | `lcd_state` | `2` | `3` |
 | display config (`SurfaceFlinger` 1035) | `0` → 1080×2280@60 | `1` → 720×1520@68 |
-| density | `wm density reset` (440) | `wm density 320` |
 | backlight | re-push the framework brightness (both panels) | ← |
+
+Density goes first because changing it is a configuration change and the activity
+relaunch is the slowest step (~1 s); running it before the panel moves hides it
+behind the switch instead of leaving the new panel at the wrong dpi afterwards.
 
 The display config must come *after* the panel: it is validated against the
 panel in use, and the wrapper sizes the framebuffer from the resulting config.
