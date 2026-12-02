@@ -170,7 +170,7 @@ setprop persist.hwcshim.cfg1 720x1520
 
 ## Verified on device
 
-LineageOS 22.2 (Android 15), `nx616j`, Magisk 27, module installed, clean boot,
+LineageOS 22.2 (Android 15), `nx616j`, Magisk 31.1, module installed, clean boot,
 then two full `main → rear → main` cycles. Numbers read out of the running HAL
 with `probe_state.sh`:
 
