@@ -42,6 +42,7 @@ set_perm_recursive "$MODPATH" 0 0 0755 0644
 set_perm "$STASH" 0 0 0644
 set_perm "$MODPATH/system/vendor/lib64/hw/hwcomposer.qcom.so" 0 0 0644
 set_perm "$MODPATH/post-fs-data.sh" 0 0 0755
+set_perm "$MODPATH/service.sh" 0 0 0755
 
 # The stock copy is a new file under /vendor/lib64/hw, so Magisk labels it
 # system_file; hal_graphics_composer_default may only read vendor_file and the

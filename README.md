@@ -133,7 +133,9 @@ why the helper uses the transaction directly.
 
 Density matters for usability rather than correctness: the rear panel is 320 dpi
 but the system density is 440, so leaving it alone gives oversized UI and a
-narrower layout.
+narrower layout. The override lives in Settings and survives a reboot, while the
+kernel always boots on the primary panel — so `service.sh` resets it to 440 once
+the framework is up, but only when the primary panel is the active one.
 
 ### Verifying it worked
 
@@ -218,7 +220,8 @@ $CC -shared -fPIC -O2 -Ishim -o hwcomposer.qcom.so shim/hwc_wrap.c -ldl -llog
 ```
 shim/hwc_wrap.c        the wrapper (one .so, ~9 KB)
 shim/hwc_abi.h         minimal hw_module_t / hw_device_t / hwc2_device_t layout
-module/                Magisk module: customize.sh, post-fs-data.sh, sepolicy.rule
+module/                Magisk module: customize.sh, post-fs-data.sh, service.sh,
+                       sepolicy.rule
 tools/nx_display.sh    panel switch helper (panel + config + density)
 patch/                 upstream source patch for LineageOS Gerrit (track B)
 docs/track-b.md        how to submit track B

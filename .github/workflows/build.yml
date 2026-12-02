@@ -50,11 +50,11 @@ jobs:
           VER="$(sed -n 's/^version=//p' module/module.prop)"
           rm -rf stage dist
           mkdir -p stage/system/vendor/lib64/hw stage/tools dist
-          cp module/module.prop module/customize.sh module/sepolicy.rule module/post-fs-data.sh stage/
+          cp module/module.prop module/customize.sh module/sepolicy.rule module/post-fs-data.sh module/service.sh stage/
           cp tools/*.sh stage/tools/
           cp build/hwcomposer.qcom.so stage/system/vendor/lib64/hw/
           chmod 0644 stage/module.prop stage/customize.sh stage/sepolicy.rule
-          chmod 0755 stage/post-fs-data.sh stage/tools/*.sh
+          chmod 0755 stage/post-fs-data.sh stage/service.sh stage/tools/*.sh
           chmod 0644 stage/system/vendor/lib64/hw/hwcomposer.qcom.so
           OUT="dist/nx616j-hwc-dualscreen-${VER}.zip"
           ( cd stage && zip -r9 "../$OUT" . )
