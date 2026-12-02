@@ -7,10 +7,17 @@
 #
 #   1. panel routing   /sys/kernel/lcd_enhance/lcd_state
 #                      2 = primary panel, 3 = rear panel   (0/1/4 are rejected)
-#                      The bridge rewrites it to 0/1 once the panel is up, so a
-#                      read-back of 0 means primary and 1 means rear.
-#                      The dsi bridge samples it while enabling, so the write
-#                      must happen with the screen off.
+#                      The store handler switches the dsi panel itself, about
+#                      200 ms later:
+#                        [ZtemtDisp] [lcd_state_store] lcd_state value = 3
+#                        dsi_panel_switch Panel switching switch_panel_resource =1
+#                        [dsi_bridge_enable] switch to second panel completed
+#                      No blanking needed. An earlier version of this script
+#                      cycled the screen off and on around the write, which also
+#                      dropped the user on the keyguard after every switch - it
+#                      turns out the write alone is enough.
+#                      Afterwards the driver rewrites the file to 0 (primary) or
+#                      1 (rear), so a read-back says "applied", not "requested".
 #   2. display config  SurfaceFlinger transaction 1035 <config id>
 #                      config 0 = 1080x2280@60 (primary), 1 = 720x1520@68 (rear)
 #                      `cmd display set-user-preferred-display-mode` only records
@@ -18,9 +25,8 @@
 #                      transaction above is what actually reconfigures the pipe.
 #   3. density         440 for the primary panel, 320 for the rear (its own dpi)
 #
-# The active config must be set after the panel is up: the HWC shim watches the
-# config and resizes the framebuffer, and the config is validated against the
-# panel that is currently in use.
+# The config must come *after* the panel: it is validated against the panel in
+# use, and the HWC shim sizes the framebuffer from the resulting config.
 #
 # usage: nx_display.sh main | rear | state
 # needs root (sysfs write + `service call`)
@@ -46,15 +52,6 @@ panel_name() {  # $1 = raw lcd_state
   esac
 }
 
-wake_screen() {
-  i=0
-  while [ "$(screen_state)" != "ON" ] && [ $i -lt 10 ]; do
-    input keyevent 224
-    sleep 1
-    i=$((i + 1))
-  done
-}
-
 # config id for a given resolution, as reported by SurfaceFlinger
 config_id() {
   dumpsys display 2>/dev/null \
@@ -69,7 +66,7 @@ set_config() {  # $1 = width, $2 = height
   i=0
   while [ $i -lt 8 ]; do
     service call SurfaceFlinger 1035 i32 "$id" >/dev/null 2>&1
-    sleep 2
+    sleep 1
     if dumpsys display 2>/dev/null | grep -q "real $1 x $2"; then
       return 0
     fi
@@ -78,29 +75,23 @@ set_config() {  # $1 = width, $2 = height
   die "display did not switch to ${1}x${2}"
 }
 
-switch_panel() {  # $1 = lcd_state value
-  input keyevent 223            # screen off: the bridge re-reads lcd_state on enable
-  sleep 3
-  echo "$1" > "$LCD"
-  sleep 1
-  input keyevent 224            # screen on: bridge programs the requested panel
-  sleep 6
-  wake_screen
-  sleep 2
+switch_panel() {  # $1 = lcd_state value to request
+  echo "$1" > "$LCD" || die "cannot write $LCD"
+  sleep 2                 # the bridge logs "completed" ~200 ms later
 }
 
 case "$1" in
   main)
     switch_panel 2
     set_config 1080 2280
-    sleep 2
+    sleep 1
     wm density reset
     ;;
 
   rear)
     switch_panel 3
     set_config 720 1520
-    sleep 2
+    sleep 1
     wm density 320
     ;;
 

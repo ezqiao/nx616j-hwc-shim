@@ -13,8 +13,8 @@
 
 set -eu
 
-VERSION="1.0"
-VERSION_CODE="1"
+VERSION="1.1"
+VERSION_CODE="2"
 
 SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
 [ -n "$SDK" ] || { echo "ANDROID_HOME is not set" >&2; exit 1; }

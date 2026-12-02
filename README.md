@@ -123,10 +123,13 @@ It does three things in order, because all three have to agree:
 | display config (`SurfaceFlinger` 1035) | `0` → 1080×2280@60 | `1` → 720×1520@68 |
 | density | `wm density reset` (440) | `wm density 320` |
 
-`lcd_state` is only sampled while the dsi bridge enables the panel, so the write
-happens with the screen off (`input keyevent 223` … `224`). The display config
-must come *after* the panel is up: it is validated against the panel in use, and
-the wrapper sizes the framebuffer from the resulting config.
+`lcd_state` switches the panel on its own: the store handler calls
+`dsi_panel_switch` and the bridge re-enables the dsi link about 200 ms later.
+No blanking is involved, so the currently open app stays open — an earlier
+version of the helper cycled the screen off and on around the write and dropped
+the user on the keyguard every single time. The display config must come *after*
+the panel: it is validated against the panel in use, and the wrapper sizes the
+framebuffer from the resulting config. A whole switch takes ~4 s.
 
 Note that `2`/`3` are the values you **write**; once the bridge has programmed a
 panel it rewrites the file to `0` (primary) or `1` (rear). Reading the sysfs node
@@ -136,6 +139,19 @@ encodings. A freshly booted device reads `0`.
 `cmd display set-user-preferred-display-mode` looks like the right call but only
 records a preference on this build — it never reaches SurfaceFlinger, which is
 why the helper uses the transaction directly.
+
+### The switch is one sysfs write
+
+```
+# echo 3 > /sys/kernel/lcd_enhance/lcd_state          (screen on the whole time)
+[ 1612.683241] [ZtemtDisp] [lcd_state_store: 220] lcd_state value = 3
+[ 1612.716874] msm-dsi-panel:[dsi_panel_switch:4741] dsi_panel_switch Panel switching switch_panel_resource =1 lcd_states =3
+[ 1612.921599] dsi-drm:[dsi_bridge_enable] jbc switch to second panel completed lcd_states =1 dsi_bridge_enable
+```
+
+`0.2 s` from write to "switch completed", and the framework is none the wiser
+until the display config moves. That is why the helper is four lines of real
+work and not a screen-off dance.
 
 Density matters for usability rather than correctness: the rear panel is 320 dpi
 but the system density is 440, so leaving it alone gives oversized UI and a
@@ -174,15 +190,17 @@ setprop persist.hwcshim.cfg1 720x1520
 Typing a command to swap panels is a silly way to use a dual-screen phone, so
 `app/` builds a small app: it shows which panel is live and switches on one tap.
 
+<img src="docs/app.png" width="320" alt="the app, running on the rear panel">
+
 It is not a reimplementation. The app ships `tools/nx_display.sh` inside the APK
 as an asset, writes it to `/data/local/tmp/nx616j_panel.sh` through `su`, runs it
 and prints what it said. One implementation, so the module and the app can never
 disagree about which sysfs value or display config means what.
 
 - Root is required (Magisk); the first tap pops the usual prompt.
-- A switch takes ~15 s, because the panel is only sampled while the dsi bridge
-  enables it — the helper turns the screen off, writes, turns it back on, then
-  moves the display config.
+- A switch takes ~4 s: write the panel node (the bridge switches in 0.2 s), move
+  the display config, set the density. The screen never blanks, so the activity
+  stays in front and the result lands on the panel you asked for.
 - Built in CI with `aapt2` → `javac` → `d8` → `apksigner`, no Gradle and no
   AndroidX: see `app/build.sh`, about 30 s.
 - `app/keystore/release.jks` is committed so that updates keep the same
@@ -228,6 +246,11 @@ the panel's own resolution — no letterboxing, no scaling. The watcher had run
 Both screenshots are raw `screencap` output, not photos of the device — which is
 the point: the composition is 720×1520 when the rear panel is up, so the panel
 has nothing to crop.
+
+For v1.3.0 the same round trip was driven by one tap in the app rather than a
+shell: 4 s from tap to a 720×1520 frame, `SETFB_CALLS` up by one, and the
+activity was still `topResumedActivity` afterwards. No keyguard, because the
+screen never blanks — the panel node does the switching by itself.
 
 ## Uninstall / recover
 

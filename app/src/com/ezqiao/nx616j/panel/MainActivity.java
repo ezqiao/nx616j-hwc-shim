@@ -189,8 +189,9 @@ public class MainActivity extends Activity {
         root.addView(refreshBtn, refLp);
 
         TextView note = new TextView(this);
-        note.setText("需要 root（Magisk）。首次点击会在弹窗里请求授权，切换时屏幕会闪两三次，别慌。"
-                + "\n切到副屏用 720×1520 与 320dpi；切回主屏恢复 1080×2280 与 440dpi。");
+        note.setText("需要 root（Magisk）。首次点击会在弹窗里请求授权，之后不再打扰。"
+                + "\n切到副屏用 720×1520 与 320dpi；切回主屏恢复 1080×2280 与 440dpi。"
+                + "\n切换不熄屏，画面会闪一下，当前页面不会掉到后台。");
         note.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
         note.setTextColor(MUTED);
         note.setLineSpacing(dp(3), 1f);
@@ -268,7 +269,7 @@ public class MainActivity extends Activity {
 
         headline.setText(toRear ? "正在切到副屏…" : "正在切回主屏…");
         headline.setTextColor(ACCENT);
-        detail.setText("熄屏 → 写 lcd_state → 亮屏 → 切 config → 调密度，约 15 秒");
+        detail.setText("写 lcd_state → 切 display config → 调密度，约 5 秒");
         toggleBtn.setEnabled(false);
         refreshBtn.setEnabled(false);
         log.setText("");
