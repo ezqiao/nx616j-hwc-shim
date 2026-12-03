@@ -1,4 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">双面屏</string>
+    <string name="quick_name">副屏切换</string>
 </resources>

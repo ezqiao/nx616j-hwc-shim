@@ -21,5 +21,27 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <!--
+            The home screen shortcut. Its own task, kept out of recents: it is
+            around for the few seconds a switch takes and then finishes, so it
+            has no business showing up in the task switcher.
+        -->
+        <activity
+            android:name=".QuickSwitchActivity"
+            android:configChanges="density|fontScale|keyboardHidden|orientation|screenLayout|screenSize|smallestScreenSize|uiMode"
+            android:excludeFromRecents="true"
+            android:exported="true"
+            android:icon="@mipmap/ic_quick"
+            android:label="@string/quick_name"
+            android:launchMode="singleTask"
+            android:roundIcon="@mipmap/ic_quick"
+            android:taskAffinity="com.ezqiao.nx616j.panel.quick"
+            android:theme="@style/QuickTheme">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
     </application>
 </manifest>

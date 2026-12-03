@@ -142,14 +142,35 @@ encodings. A freshly booted device reads `0`.
 records a preference on this build — it never reaches SurfaceFlinger, which is
 why the helper uses the transaction directly.
 
-### The panel swap is completed by the backlight, not by the write
+### The sequence: blank, density, swap, light
 
-Writing `lcd_state` only records the request. The swap really happens inside
-`dsi_panel_set_backlight()`, on the call that drives the backlight to **0** —
-i.e. when the display blanks:
+The helper blanks on purpose. Four things have to agree, and three of them are
+visible if you do them in the open:
+
+| step | what happens | why it is here |
+|---|---|---|
+| 1 `lcd_state` ← 2/3 | the swap is *registered*, nothing more | the store handler only records the request |
+| 2 backlight ← 0 | screen goes dark, and the swap runs | see below: the swap lives inside the backlight call |
+| 3 `wm density` | every activity relaunches and relayouts | invisible while dark |
+| 4 `SurfaceFlinger 1035` | display config moves, framebuffer follows | validated against the live panel |
+| 5 backlight ← snapshot | screen comes back at the level it had | the driver drops writes during the swap |
+
+Steps 1 and 2 are a few milliseconds apart, so from the outside it is one event:
+the screen goes dark, and it stays dark until the new panel is programmed and
+the old brightness is pushed back. About 6 seconds end to end.
+
+Step 3 is the reason for the blank. A density change is a configuration change:
+every activity relaunches at the new dpi. Done with the panel lit, that is a
+visible flicker of half-resized widgets — and switching *back* to the primary
+panel used to finish with the old 320 dpi still in effect for a second, which is
+the "dpi delay" this ordering removes.
+
+Step 2 is not decoration either. Writing `lcd_state` only records the request;
+the swap really happens inside `dsi_panel_set_backlight()`, on the call that
+drives the backlight to **0**:
 
 ```
-# echo 3 > /sys/kernel/lcd_enhance/lcd_state          (screen on the whole time)
+# echo 3 > /sys/kernel/lcd_enhance/lcd_state
 [ZtemtDisp] [lcd_state_store: 220] lcd_state value = 3
 [drm:sde_backlight_device_update_status] set bl level 0
 msm-dsi-panel:[dsi_panel_switch:4741] Panel switching switch_panel_resource =1 lcd_states =3
@@ -163,17 +184,28 @@ whole window the driver answers every backlight write with
 dsi_panel_set_backlight: it is switching do not need to setbacklight!
 ```
 
-So if the framework's next brightness write lands inside the window it is
-silently dropped. The backlight stays at 0, the panel is enabled but unlit, and
-nothing retries — `DisplayPowerController` believes the value it asked for was
-applied. That is the "rear panel stays black until you lock and unlock" bug: the
-unblank is what makes the framework send the brightness again.
+That is why step 5 exists and why it restores a value captured *before* anything
+moved. A brightness write that lands inside the window is dropped for good: the
+panel is enabled but unlit, and `DisplayPowerController` believes the value it
+asked for was applied, so nothing retries. That was the original "rear panel
+stays black until you lock and unlock" bug — the unblank was the only thing that
+made the framework send the brightness again.
 
-The helper therefore waits for the switch to settle and then pushes the current
-framework brightness (`dumpsys display` → `Display Brightness=`) back into
-`/sys/class/backlight/panel0-backlight/brightness`. Two different values are
-needed because the backlight class drops writes that change nothing; the nudge
-is one step down, never through 0, so the panel does not blank twice.
+The backlight class also drops writes that do not change the value, so both the
+blank and the restore step one level in between. The step never goes through 0 on
+the way up: that would blank the panel a second time.
+
+### When it fails
+
+Every step after the snapshot is guarded, and all of them funnel into one
+rollback: the old panel, the old config, the old density and the old backlight,
+put back through the same blank/swap/light path so the screen cannot be left
+dark. The snapshot also goes to `/data/local/tmp/nx616j_panel.orig`, because a
+`kill -9` gives no trap a chance to run — `recover` reads that file and restores
+from it, and the app calls it on its own if it ever finds the backlight at 0.
+
+A lock directory keeps two taps from interleaving: the second one would otherwise
+snapshot a half-switched state and "restore" it.
 
 ```sh
 su -c 'sh /data/local/tmp/nx_display.sh state'
@@ -215,20 +247,33 @@ setprop persist.hwcshim.cfg1 720x1520
 ## The app
 
 Typing a command to swap panels is a silly way to use a dual-screen phone, so
-`app/` builds a small app: it shows which panel is live and switches on one tap.
+`app/` puts two icons on the home screen:
+
+- **双面屏** — a status card (which panel, its size, dpi, backlight) and one
+  button.
+- **副屏切换** — a shortcut that does nothing but switch. Tap it and the panel
+  changes; there is no second step, and no choosing a direction, because the
+  helper reads the live panel and goes the other way.
 
 <img src="docs/app.png" width="320" alt="the app, running on the rear panel">
 
-It is not a reimplementation. The app ships `tools/nx_display.sh` inside the APK
-as an asset, writes it to `/data/local/tmp/nx616j_panel.sh` through `su`, runs it
-and prints what it said. One implementation, so the module and the app can never
-disagree about which sysfs value or display config means what.
+The shortcut looks like an empty black screen, and that is the point: a switch
+spends most of its life with the backlight at 0, so the only thing it could show
+is the half second before the panel goes dark. It draws a dot and a line of text,
+starts `nx_display.sh toggle`, and finishes the moment the switch is done — which
+is why it lives in its own task and stays out of recents.
+
+Neither screen is a reimplementation. The app ships `tools/nx_display.sh` inside
+the APK as an asset, writes it to `/data/local/tmp/nx616j_panel.sh` through `su`,
+runs it and prints what it said. One implementation, so the module and the app can
+never disagree about which sysfs value or display config means what.
 
 - Root is required (Magisk); the first tap pops the usual prompt.
-- A switch takes ~8 s: write the panel node, move the display config, set the
-  density, then re-push the brightness once the driver has finished switching.
-  The screen never blanks, so the activity stays in front and the result lands on
-  the panel you asked for.
+- A switch takes ~6 s: register the panel, blank (which performs the swap), set
+  the density behind the dark screen, move the display config, restore the
+  brightness captured at the start. A failure at any step rolls all four back.
+- The status card also repairs a screen left dark by an interrupted switch: if
+  the backlight reads 0 it runs `recover`, at most twice.
 - Built in CI with `aapt2` → `javac` → `d8` → `apksigner`, no Gradle and no
   AndroidX: see `app/build.sh`, about 30 s.
 - `app/keystore/release.jks` is committed so that updates keep the same
@@ -236,15 +281,15 @@ disagree about which sysfs value or display config means what.
   and it is not a secret worth protecting — re-key if you fork.
 
 ```sh
-adb install -r nx616j-panel-1.0.apk
+adb install -r nx616j-panel-1.3.apk
 ```
 
-The activity also takes the panel as an extra, which is how this was tested
-without tapping anything:
+Both activities also take the panel as an extra or a mode, which is how this is
+tested without tapping anything:
 
 ```sh
 adb shell am start -n com.ezqiao.nx616j.panel/.MainActivity --es mode rear
-adb shell am start -n com.ezqiao.nx616j.panel/.MainActivity --es mode main
+adb shell am start -n com.ezqiao.nx616j.panel/.QuickSwitchActivity
 ```
 
 ## Verified on device
@@ -339,8 +384,8 @@ shim/hwc_wrap.c        the wrapper (one .so, ~9 KB)
 shim/hwc_abi.h         minimal hw_module_t / hw_device_t / hwc2_device_t layout
 module/                Magisk module: customize.sh, post-fs-data.sh, service.sh,
                        sepolicy.rule
-tools/nx_display.sh    panel switch helper (panel + config + density)
-app/                   panel switch app: one activity, no AndroidX, no Gradle
+tools/nx_display.sh    panel switch helper (blank, density, panel, config, light)
+app/                   panel switch app: two activities, no AndroidX, no Gradle
 app/build.sh           aapt2 -> javac -> d8 -> apksigner
 patch/                 upstream source patch for LineageOS Gerrit (track B)
 docs/track-b.md        how to submit track B

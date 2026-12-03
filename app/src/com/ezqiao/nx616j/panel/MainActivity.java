@@ -37,6 +37,7 @@ public class MainActivity extends Activity {
 
     private static final String HELPER = "/data/local/tmp/nx616j_panel.sh";
     private static final String LCD = "/sys/kernel/lcd_enhance/lcd_state";
+    private static final String BL = "/sys/class/backlight/panel0-backlight/brightness";
 
     private static final int BG = 0xFF0D1315;
     private static final int CARD = 0xFF171F22;
@@ -61,6 +62,8 @@ public class MainActivity extends Activity {
     private boolean busy;
     private boolean isRear;
     private boolean known;
+    private boolean recovering;
+    private int recoverAttempts;
 
     @Override
     protected void onCreate(Bundle state) {
@@ -191,7 +194,8 @@ public class MainActivity extends Activity {
         TextView note = new TextView(this);
         note.setText("需要 root（Magisk）。首次点击会在弹窗里请求授权，之后不再打扰。"
                 + "\n切到副屏用 720×1520 与 320dpi；切回主屏恢复 1080×2280 与 440dpi。"
-                + "\n切换不熄屏，当前页面不会掉到后台。");
+                + "\n切换时屏幕会黑约 6 秒（DPI 重排藏在黑屏里），随后自动亮起，不会停黑。"
+                + "\n想一步到位，桌面上的「副屏切换」快捷方式点一下就行。");
         note.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
         note.setTextColor(MUTED);
         note.setLineSpacing(dp(3), 1f);
@@ -269,7 +273,7 @@ public class MainActivity extends Activity {
 
         headline.setText(toRear ? "正在切到副屏…" : "正在切回主屏…");
         headline.setTextColor(ACCENT);
-        detail.setText("写 lcd_state → 切 config → 调密度 → 补背光，约 8 秒");
+        detail.setText("黑屏 → 调 DPI → 切面板 → 亮屏，约 6 秒，中途失败会自动退回");
         toggleBtn.setEnabled(false);
         refreshBtn.setEnabled(false);
         log.setText("");
@@ -305,7 +309,10 @@ public class MainActivity extends Activity {
         EXEC.execute(new Runnable() {
             @Override
             public void run() {
-                final Result r = su("cat " + LCD + " 2>/dev/null; wm size; wm density");
+                // The backlight is read along with the rest so a screen left
+                // dark by an interrupted switch can be noticed and fixed here.
+                final Result r = su("cat " + LCD + " 2>/dev/null; wm size; wm density; "
+                        + "echo BL=$(cat " + BL + " 2>/dev/null)");
                 ui.post(new Runnable() {
                     @Override
                     public void run() {
@@ -319,12 +326,15 @@ public class MainActivity extends Activity {
     private void applyState(String out) {
         String lcd = null;
         String physSize = null, overSize = null, physDens = null, overDens = null;
+        String backlight = null;
 
         String[] lines = out.split("\n");
         for (int i = 0; i < lines.length; i++) {
             String s = lines[i].trim();
             if (s.length() == 0) continue;
-            if (lcd == null && s.matches("\\d{1,3}")) {
+            if (s.startsWith("BL=")) {
+                backlight = s.substring(3).trim();
+            } else if (lcd == null && s.matches("\\d{1,3}")) {
                 lcd = s;
             } else if (s.startsWith("Physical size:")) {
                 physSize = s.substring("Physical size:".length()).trim();
@@ -368,6 +378,30 @@ public class MainActivity extends Activity {
                 + " · 密度 " + (dens == null ? "?" : dens) + "dpi"
                 + " · " + (rear ? "副屏 720×1520" : "主屏 1080×2280"));
         toggleBtn.setText(rear ? "切回主屏  1080×2280" : "切到副屏  720×1520");
+
+        // A switch that was interrupted leaves the backlight at 0: the panel is
+        // programmed but unlit, and nothing else in the system notices. Opening
+        // this screen is then the way back, so fix it here - twice at most, in
+        // case the helper cannot get root either.
+        if (!busy && !recovering && recoverAttempts < 2 && "0".equals(backlight)) {
+            recovering = true;
+            recoverAttempts++;
+            appendLog("检测到屏幕未点亮（背光 = 0），正在恢复…");
+            EXEC.execute(new Runnable() {
+                @Override
+                public void run() {
+                    final Result r = su("sh " + HELPER + " recover");
+                    recovering = false;
+                    ui.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            appendLog(r.out.trim());
+                            doRefresh();
+                        }
+                    });
+                }
+            });
+        }
     }
 
     private String explain(String out) {
