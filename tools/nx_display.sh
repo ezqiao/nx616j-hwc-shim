@@ -61,6 +61,11 @@
 # usage: nx_display.sh main | rear | toggle | state | recover
 # needs root (sysfs write + `service call`)
 
+# The driver clamps the level it is given (4095 reads back as 4005, or 3895 after
+# a reboot). A clamp is a success - a dropped write is not - so every check below
+# allows this much slack.
+TOL=320
+
 LCD=/sys/kernel/lcd_enhance/lcd_state
 BL=/sys/class/backlight/panel0-backlight/brightness
 
@@ -212,10 +217,10 @@ fw_raw() {
   awk -v b="$fw" 'BEGIN { printf "%d", b * 4095 + 0.5 }' 2>/dev/null
 }
 
-# Brings the panel back up, verified. The comparison has to be fuzzy: the driver
-# clamps anything above 4005 even though max_brightness says 4095, so a strict
-# read-back check would retry forever and then "fall back" to an unrelated level
-# - which is how an earlier version left the screen at 1024.
+# Brings the panel back up, verified. The comparison has to be fuzzy: max_brightness
+# says 4095, but the driver clamps what it is given (4005 in one boot, 3895 in
+# another), so a strict read-back check retries forever and then "falls back" to
+# an unrelated level - which is how an earlier version left the screen at 1024.
 light_up() {  # $1 = raw level
   lvl=$1
   [ "$lvl" -ge 2 ] || lvl=2         # never "restore" to black
@@ -224,7 +229,7 @@ light_up() {  # $1 = raw level
     got=$(cat "$BL" 2>/dev/null | tr -d ' \r\n')
     case "$got" in ''|*[!0-9]*) got=0 ;; esac
     d=$((got - lvl)); [ $d -lt 0 ] && d=$((-d))
-    [ $d -le 96 ] && return 0
+    [ $d -le $TOL ] && return 0
     echo "$lvl" > "$BL" 2>/dev/null
     sleep 0.2
     i=$((i + 1))
@@ -300,7 +305,7 @@ switch_to() {  # $1 = target panel index (0/1)
   lvl=$(fw_raw)
   case "$lvl" in ''|*[!0-9]*) lvl=$CUR_BL ;; esac
   d=$((lvl - CUR_BL)); [ $d -lt 0 ] && d=$((-d))
-  if [ $d -gt 96 ]; then
+  if [ $d -gt $TOL ]; then
     # the framework is about to animate to a different level: let it land first
     i=0
     while [ $i -lt 6 ]; do

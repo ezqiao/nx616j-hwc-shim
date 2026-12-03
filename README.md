@@ -208,10 +208,12 @@ Two consequences the sequence above is built around:
   the file actually says, because a dropped write looks exactly like a successful
   one to the caller.
 
-The comparison in `light_up()` is fuzzy on purpose: `max_brightness` reports
-4095, the driver clamps to 4005, so a strict read-back check retries forever and
-then "falls back" to some unrelated level - which is how an earlier build left a
-switched screen at 1024.
+The comparison in `light_up()` is fuzzy on purpose. `max_brightness` reports
+4095, but the driver clamps what it is handed - 4005 in one boot, 3895 in the
+next - so a strict read-back check retries forever and then "falls back" to some
+unrelated level, which is how an earlier build left a switched screen at 1024.
+A clamp counts as success; a dropped write does not, and a dropped write leaves
+the level at 0 right after the blank.
 
 The framework's own idea of the brightness is the source of truth for the final
 level: `DisplayPowerController` caches it and does not resend it after a display
@@ -285,8 +287,18 @@ Typing a command to swap panels is a silly way to use a dual-screen phone, so
 The shortcut looks like an empty black screen, and that is the point: a switch
 spends most of its life with the backlight at 0, so the only thing it could show
 is the half second before the panel goes dark. It draws a dot and a line of text,
-starts `nx_display.sh toggle`, and finishes the moment the switch is done — which
+starts `nx_display.sh toggle`, and finishes the moment the switch is done - which
 is why it lives in its own task and stays out of recents.
+
+Both entries are ordinary `LAUNCHER` activities, so "副屏切换" can be dragged
+out of the app drawer onto the workspace and then it is a one-tap switch from the
+home screen:
+
+<img src="docs/desktop-shortcut.png" width="420" alt="the switch shortcut on the home screen">
+
+Measured from that icon, primary → rear: 1.55 s from tap to a lit 720×1520
+frame, of which 0.9 s is the dark window. Rear → primary 1.27 s. The launcher is
+the resumed activity again afterwards - the switch leaves no task behind.
 
 Neither screen is a reimplementation. The app ships `tools/nx_display.sh` inside
 the APK as an asset, writes it to `/data/local/tmp/nx616j_panel.sh` through `su`,
@@ -307,7 +319,7 @@ never disagree about which sysfs value or display config means what.
   and it is not a secret worth protecting — re-key if you fork.
 
 ```sh
-adb install -r nx616j-panel-1.4.apk
+adb install -r nx616j-panel-1.5.apk
 ```
 
 Both activities also take the panel as an extra or a mode, which is how this is
