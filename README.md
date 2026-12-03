@@ -142,58 +142,83 @@ encodings. A freshly booted device reads `0`.
 records a preference on this build — it never reaches SurfaceFlinger, which is
 why the helper uses the transaction directly.
 
-### The sequence: blank, density, swap, light
+### The sequence: blank, density, request, mode, light
 
 The helper blanks on purpose. Four things have to agree, and three of them are
 visible if you do them in the open:
 
 | step | what happens | why it is here |
 |---|---|---|
-| 1 `lcd_state` ← 2/3 | the swap is *registered*, nothing more | the store handler only records the request |
-| 2 backlight ← 0 | screen goes dark, and the swap runs | see below: the swap lives inside the backlight call |
-| 3 `wm density` | every activity relaunches and relayouts | invisible while dark |
-| 4 `SurfaceFlinger 1035` | display config moves, framebuffer follows | validated against the live panel |
-| 5 backlight ← snapshot | screen comes back at the level it had | the driver drops writes during the swap |
+| 1 backlight <- 0 | screen goes dark | must come *first*: a pending request freezes the backlight |
+| 2 `wm density` | every activity relaunches and relayouts | invisible while dark |
+| 3 `lcd_state` <- 3/2 | the swap is *requested*, nothing more | the store handler only records the number |
+| 4 `SurfaceFlinger 1035` | display comes up in the other mode | this is the call that reprograms the bridge |
+| 5 backlight <- level | screen comes back at the framework's level | verified, because lost writes are silent |
 
-Steps 1 and 2 are a few milliseconds apart, so from the outside it is one event:
-the screen goes dark, and it stays dark until the new panel is programmed and
-the old brightness is pushed back. About 6 seconds end to end.
+Whole thing is about a second: the dark window measured on the device is
+0.6-1.0 s, and the screen is lit again before the animation of a normal
+brightness change would have finished.
 
-Step 3 is the reason for the blank. A density change is a configuration change:
+Step 2 is the reason for the blank. A density change is a configuration change:
 every activity relaunches at the new dpi. Done with the panel lit, that is a
-visible flicker of half-resized widgets — and switching *back* to the primary
+visible flicker of half-resized widgets - and switching *back* to the primary
 panel used to finish with the old 320 dpi still in effect for a second, which is
 the "dpi delay" this ordering removes.
 
-Step 2 is not decoration either. Writing `lcd_state` only records the request;
-the swap really happens inside `dsi_panel_set_backlight()`, on the call that
-drives the backlight to **0**:
+### Who actually swaps the panel
+
+Not the backlight, and this is where an earlier version of this helper was
+wrong. `lcd_state_store()` only assigns the number:
+
+```c
+lcd_states = val;                       /* drivers/gpu/drm/msm/nubia_disp_preference.c */
+```
+
+The bridge is reprogrammed in `dsi_panel_switch()`, which the kernel reaches from
+`dsi_display_enable()` when the display is brought up in a mode flagged
+`DSI_MODE_FLAG_DMS` - which is exactly what a SurfaceFlinger switch to the
+720x1520 mode does. So the request has to be in place *before* transaction 1035,
+and 1035 is what does the work:
 
 ```
 # echo 3 > /sys/kernel/lcd_enhance/lcd_state
 [ZtemtDisp] [lcd_state_store: 220] lcd_state value = 3
-[drm:sde_backlight_device_update_status] set bl level 0
+# service call SurfaceFlinger 1035 i32 1
 msm-dsi-panel:[dsi_panel_switch:4741] Panel switching switch_panel_resource =1 lcd_states =3
 dsi-drm:[dsi_bridge_enable] jbc switch to second panel completed lcd_states =1
 ```
 
-From `dsi_panel_switch` to `dsi_bridge_enable` is about 250 ms, and for that
-whole window the driver answers every backlight write with
+`lcd_state` reads 0 (primary) or 1 (rear) once the bridge is done; 2 and 3 are
+requests it has not consumed yet. That distinction is the only trustworthy
+progress signal, and it is why the helper polls the raw file instead of
+believing the value it just wrote.
+
+The same code also explains the frozen backlight. For as long as `lcd_states`
+holds a request, `dsi_panel_set_backlight()` refuses to do anything:
 
 ```
 dsi_panel_set_backlight: it is switching do not need to setbacklight!
 ```
 
-That is why step 5 exists and why it restores a value captured *before* anything
-moved. A brightness write that lands inside the window is dropped for good: the
-panel is enabled but unlit, and `DisplayPowerController` believes the value it
-asked for was applied, so nothing retries. That was the original "rear panel
-stays black until you lock and unlock" bug — the unblank was the only thing that
-made the framework send the brightness again.
+Two consequences the sequence above is built around:
 
-The backlight class also drops writes that do not change the value, so both the
-blank and the restore step one level in between. The step never goes through 0 on
-the way up: that would blank the panel a second time.
+- the blank has to happen **before** the request - afterwards every backlight
+  write is dropped until the mode switch completes;
+- the restore has to happen **after** the panel settles, and it has to check what
+  the file actually says, because a dropped write looks exactly like a successful
+  one to the caller.
+
+The comparison in `light_up()` is fuzzy on purpose: `max_brightness` reports
+4095, the driver clamps to 4005, so a strict read-back check retries forever and
+then "falls back" to some unrelated level - which is how an earlier build left a
+switched screen at 1024.
+
+The framework's own idea of the brightness is the source of truth for the final
+level: `DisplayPowerController` caches it and does not resend it after a display
+reconfigure, so a value that never reached the panel stays lost until the user
+touches the brightness slider. That was the original "rear panel stays black
+until you lock and unlock" bug; restoring the framework's level instead of the
+snapshot is what closes it for good.
 
 ### When it fails
 
@@ -269,9 +294,10 @@ runs it and prints what it said. One implementation, so the module and the app c
 never disagree about which sysfs value or display config means what.
 
 - Root is required (Magisk); the first tap pops the usual prompt.
-- A switch takes ~6 s: register the panel, blank (which performs the swap), set
-  the density behind the dark screen, move the display config, restore the
-  brightness captured at the start. A failure at any step rolls all four back.
+- A switch takes about a second: blank, set the density behind the dark screen,
+  register the panel, move the display config (which performs the swap), light
+  the new panel at the level the framework wants. A failure at any step rolls all
+  four back, through the same path.
 - The status card also repairs a screen left dark by an interrupted switch: if
   the backlight reads 0 it runs `recover`, at most twice.
 - Built in CI with `aapt2` → `javac` → `d8` → `apksigner`, no Gradle and no
@@ -281,7 +307,7 @@ never disagree about which sysfs value or display config means what.
   and it is not a secret worth protecting — re-key if you fork.
 
 ```sh
-adb install -r nx616j-panel-1.3.apk
+adb install -r nx616j-panel-1.4.apk
 ```
 
 Both activities also take the panel as an extra or a mode, which is how this is
@@ -322,8 +348,33 @@ has nothing to crop.
 
 For v1.3.0 the same round trip was driven by one tap in the app rather than a
 shell: 4 s from tap to a 720×1520 frame, `SETFB_CALLS` up by one, and the
-activity was still `topResumedActivity` afterwards. No keyguard, because the
-screen never blanks — the panel node does the switching by itself.
+activity was still `topResumedActivity` afterwards.
+
+### v1.4: the measured dark window
+
+`lcd_state` and the backlight sampled every 100 ms while the helper ran,
+rear → primary:
+
+| uptime | `lcd_state` | backlight | |
+|---|---|---|---|
+| 11970.16 | 1 | 0 | blank — the dark window starts |
+| 11970.36 | 2 | 0 | request written |
+| 11970.77 | 0 | 0 | bridge done, display is in the other mode |
+| 11971.01 | 0 | 4005 | lit |
+
+0.85 s dark, ~1.2 s from tap to a lit 1080×2280 frame. The intermediate `2` is
+the tell that this is the order that works: the request is visible for exactly
+as long as the bridge needs it.
+
+Interrupts, all on the same device:
+
+| what was done | result |
+|---|---|
+| `SIGTERM` during the blank | exit 130, panel never moved, backlight back to 4005, density back to 440 |
+| `SIGTERM` right after the request | rollback re-runs the forward path to the old panel: primary, 1080×2280, 440 dpi, lit |
+| `kill -9` after the mode switch, before the light | screen left dark on the *rear* panel; `recover` puts primary back and relights it — this is the case the app repairs on its own |
+| two `toggle`s started together | the second waits for the lock, snapshots the finished state and reports "already on …" instead of switching back |
+| screen dimmed (0.05) before a switch | comes back at the framework's level, not at the stale snapshot: the two can disagree, and the framework is the one that will never correct itself |
 
 ## Uninstall / recover
 
