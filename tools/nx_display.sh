@@ -166,17 +166,22 @@ set_config() {  # $1 = width, $2 = height
 # asked for. The second write in each round exists because the backlight class
 # drops a write that does not change the value: if the first 0 was swallowed by
 # a previous is_switching window, nothing would ever call dsi_panel_switch.
+#
+# The check is on the *raw* file, not on panel_index(): right after the request
+# is written the file reads 3 (rear requested), and panel_index() maps that to
+# "rear" - which would declare success before the bridge has done anything. Only
+# 0 and 1 mean the driver has finished programming a panel.
 blank_and_switch() {  # $1 = target panel index (0/1)
   want=$1
   i=0
   while [ $i -lt 6 ]; do
     echo 0 > "$BL" 2>/dev/null
     sleep 1
-    [ "$(panel_index)" = "$want" ] && return 0
+    [ "$(cat "$LCD" 2>/dev/null)" = "$want" ] && return 0
 
     echo 1 > "$BL" 2>/dev/null      # 1/4095 - not visible, but it is a change
     sleep 1
-    [ "$(panel_index)" = "$want" ] && return 0
+    [ "$(cat "$LCD" 2>/dev/null)" = "$want" ] && return 0
     i=$((i + 1))
   done
   say "panel did not become $(panel_name "$want") (lcd_state=$(cat "$LCD"))"
@@ -274,18 +279,32 @@ rollback() {
   [ -n "$CUR_PANEL" ] || return 0
   say "rolling back to $(panel_name "$CUR_PANEL") / density / backlight=$CUR_BL"
 
-  # Re-run the normal sequence toward the old panel. Going back through the
-  # same path is what guarantees the panel is actually programmed and lit,
-  # instead of trusting four independent writes to land.
   keep=$CUR_PANEL
   keep_bl=$CUR_BL
+
+  if [ "$(cat "$LCD" 2>/dev/null)" = "$keep" ]; then
+    # The panel never moved (or `recover` ran on a screen that is only dark):
+    # swapping it again would be a second pointless flash, so just put the
+    # density, the config and the light back.
+    say "panel already correct, restoring the rest"
+    set_density "$keep"
+    if [ "$keep" = "1" ]; then set_config 720 1520 2>/dev/null
+    else set_config 1080 2280 2>/dev/null; fi
+    light_up "$keep_bl" >/dev/null 2>&1
+    SETTLED=1
+    say "rollback done: $(panel_name "$(panel_index)") lcd_state=$(cat "$LCD")"
+    return 0
+  fi
+
+  # Otherwise re-run the normal sequence toward the old panel: going back
+  # through the same path is what guarantees it is actually programmed and
+  # lit, instead of trusting four independent writes to land.
   echo $((keep + 2)) > "$LCD" 2>/dev/null
   blank_and_switch "$keep" >/dev/null 2>&1
   set_density "$keep"
   if [ "$keep" = "1" ]; then set_config 720 1520 >/dev/null 2>&1
   else set_config 1080 2280 >/dev/null 2>&1; fi
   sleep 1
-  CUR_BL=$keep_bl
   light_up "$keep_bl" >/dev/null 2>&1
   SETTLED=1
   say "rollback done: $(panel_name "$(panel_index)") lcd_state=$(cat "$LCD")"
